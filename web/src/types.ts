@@ -64,6 +64,8 @@ export interface BucketDeletionRequest {
 }
 
 export interface RemoteBucketView {
+  usage_source?: "index" | "cloudflare";
+  sampled_at?: string;
   name: string;
   jurisdiction?: string;
   creation_date?: string;
@@ -85,6 +87,7 @@ export interface RemoteBucketView {
 export interface R2AccountUsage {
   account_id: string;
   usage_month: string;
+  usage_incomplete: boolean;
   managed_bytes: number;
   unmanaged_bytes: number;
   reserved_bytes: number;

@@ -92,6 +92,9 @@ type Store struct {
 	db              *sql.DB
 	limits          Limits
 	policy          PlacementPolicy
+	stagingMu       sync.Mutex
+	stagedBytes     int64
+	stagedPending   int64 // reserved bytes not yet written to the filesystem
 	writeActivity   sync.Mutex
 	writeActivities map[string]*keyWriteActivity
 }
@@ -491,8 +494,8 @@ func (s *Store) ListObjects(ctx context.Context, options ListOptions) (ObjectLis
 	if options.Limit <= 0 || options.Limit > 1000 {
 		options.Limit = 1000
 	}
-	rows, err := s.db.QueryContext(ctx, objectSelect+` WHERE state = ? AND object_key LIKE ? ESCAPE '\'
-		AND object_key > ? ORDER BY object_key LIMIT ?`, StateCommitted, escapeLike(options.Prefix)+"%", options.After, options.Limit+1)
+	rows, err := s.db.QueryContext(ctx, objectSelect+` WHERE state = ? AND object_key >= ? AND object_key < ?
+		AND object_key > ? ORDER BY object_key LIMIT ?`, StateCommitted, options.Prefix, prefixEnd(options.Prefix), options.After, options.Limit+1)
 	if err != nil {
 		return ObjectList{}, err
 	}
@@ -618,10 +621,8 @@ func latencyRatio(milliseconds float64) float64 {
 	return milliseconds / 2000
 }
 
-func escapeLike(value string) string {
-	replacer := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_")
-	return replacer.Replace(value)
-}
+// Keys are UTF-8. 0xff sorts after every possible next byte under SQLite BINARY.
+func prefixEnd(prefix string) string { return prefix + "\xff" }
 
 func cloneMetadata(value map[string]string) map[string]string {
 	if value == nil {
@@ -649,3 +650,20 @@ var (
 	ErrObjectNotFound        = errors.New("object not found")
 	ErrObjectETagUnavailable = errors.New("object ETag is unavailable")
 )
+
+func (s *Store) RecentObjects(ctx context.Context, limit int) ([]Object, error) {
+	rows, err := s.db.QueryContext(ctx, objectSelect+" WHERE state=? ORDER BY last_modified DESC,object_key LIMIT ?", StateCommitted, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Object{}
+	for rows.Next() {
+		obj, err := scanObject(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, obj)
+	}
+	return items, rows.Err()
+}

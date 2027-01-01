@@ -2,6 +2,7 @@ package r2
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,6 +46,16 @@ func (s *Store) AdoptObject(ctx context.Context, bucketID string, remote RemoteO
 	if err := ensureBucketActiveQuery(ctx, tx, bucketID); err != nil {
 		return Object{}, err
 	}
+	var busy bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+        EXISTS(SELECT 1 FROM r2_objects WHERE physical_bucket_id=? AND physical_key=?)
+        OR EXISTS(SELECT 1 FROM r2_physical_cleanups WHERE physical_bucket_id=? AND physical_key=?)
+        OR EXISTS(SELECT 1 FROM r2_write_intents WHERE object_key=?)`, bucketID, remote.Key, bucketID, remote.Key, remote.Key).Scan(&busy); err != nil {
+		return Object{}, err
+	}
+	if busy {
+		return Object{}, ErrObjectConflict
+	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO r2_objects(
 		object_key, object_id, physical_bucket_id, physical_key, state, size, etag, content_type,
 		metadata_json, last_modified, error, created_at, updated_at)
@@ -57,6 +68,9 @@ func (s *Store) AdoptObject(ctx context.Context, bucketID string, remote RemoteO
 	if affected, _ := result.RowsAffected(); affected != 1 {
 		return Object{}, ErrObjectConflict
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM r2_scan_findings WHERE physical_bucket_id=? AND physical_key=? AND kind=?`, bucketID, remote.Key, OrphanFinding); err != nil {
+		return Object{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return Object{}, err
 	}
@@ -65,8 +79,7 @@ func (s *Store) AdoptObject(ctx context.Context, bucketID string, remote RemoteO
 
 func (s *Store) HasPhysicalMapping(ctx context.Context, bucketID, physicalKey string) (bool, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM r2_objects
-		WHERE physical_bucket_id = ? AND physical_key = ?`, bucketID, physicalKey).Scan(&count)
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM r2_objects WHERE physical_bucket_id = ? AND physical_key = ?)`, bucketID, physicalKey).Scan(&count)
 	return count > 0, err
 }
 
@@ -223,7 +236,9 @@ func (s *Store) ListScanFindings(ctx context.Context, bucketID, kind string, lim
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	query := `SELECT id, physical_bucket_id, physical_key, kind, detail, found_at FROM r2_scan_findings WHERE 1 = 1`
+	query := `SELECT id, physical_bucket_id, physical_key, kind, detail, found_at FROM r2_scan_findings AS f
+ WHERE (f.kind <> 'orphan' OR NOT EXISTS (
+   SELECT 1 FROM r2_objects o WHERE o.physical_bucket_id=f.physical_bucket_id AND o.physical_key=f.physical_key))`
 	var args []any
 	if bucketID != "" {
 		query += " AND physical_bucket_id = ?"
@@ -274,3 +289,17 @@ func (s *Store) ListMultipartByStatus(ctx context.Context, status MultipartStatu
 }
 
 var ErrObjectConflict = errors.New("logical object key already exists")
+
+// Do not destroy data still referenced by a legacy logical alias.
+func guardPhysicalObject(ctx context.Context, tx interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, object Object) error {
+	var duplicate bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM r2_objects WHERE physical_bucket_id=? AND physical_key=? AND object_key<>?)`, object.BucketID, object.PhysicalKey, object.Key).Scan(&duplicate); err != nil {
+		return err
+	}
+	if duplicate {
+		return fmt.Errorf("物理对象存在重复映射，请先核对索引: %w", ErrObjectConflict)
+	}
+	return nil
+}

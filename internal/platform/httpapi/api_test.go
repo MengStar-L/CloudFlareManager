@@ -431,7 +431,7 @@ func TestSystemEndpointsRequireAuthenticationAndUseRequestOrigin(t *testing.T) {
 	if err := authStore.InitializeAdmin(context.Background(), "correct horse battery staple"); err != nil {
 		t.Fatal(err)
 	}
-	handler := New(Dependencies{DB: db, Auth: authStore, LogicalBucket: "unified-storage"})
+	handler := New(Dependencies{DB: db, Auth: authStore, LogicalBucket: "unified-storage", TrustedProxies: []string{"192.0.2.1/32"}})
 
 	unauthenticated := httptest.NewRecorder()
 	handler.ServeHTTP(unauthenticated, httptest.NewRequest(http.MethodGet, "/api/v1/system/endpoints", nil))

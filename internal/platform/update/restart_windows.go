@@ -15,7 +15,13 @@ func (u *Updater) Restart() {
 	if err == nil {
 		command := exec.Command(exe, os.Args[1:]...)
 		command.Stdout, command.Stderr, command.Stdin = os.Stdout, os.Stderr, os.Stdin
-		_ = command.Start()
+		if err := command.Start(); err != nil && os.Getenv("CFM_PENDING_VERSION") != "" {
+			_ = os.Unsetenv("CFM_PENDING_VERSION")
+			if u.Rollback() == nil {
+				u.Restart()
+			}
+			os.Exit(1)
+		}
 	}
 	os.Exit(0)
 }

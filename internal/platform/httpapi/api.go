@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cf-r2-manager/cf-r2-manager/internal/modules/ai"
@@ -28,32 +30,41 @@ import (
 const sessionCookieName = "cf_r2_manager_session"
 
 type Dependencies struct {
-	DB            *sql.DB
-	Auth          *auth.Store
-	Accounts      *accounts.Store
-	Jobs          *jobs.Store
-	Audit         *audit.Store
-	Credentials   *credentials.Store
-	R2            *r2.Store
-	R2Service     *r2.Service
-	Remote        accounts.RemoteClient
-	Updater       *update.Updater
-	D1            *d1.Client
-	AI            *ai.Gateway
-	AIUsage       *ai.UsageService
-	AIManagement  *ai.Management
-	Version       string
-	LogicalBucket string
-	Static        http.Handler
+	TrustedProxies []string
+	DB             *sql.DB
+	Auth           *auth.Store
+	Accounts       *accounts.Store
+	Jobs           *jobs.Store
+	Audit          *audit.Store
+	Credentials    *credentials.Store
+	R2             *r2.Store
+	R2Service      *r2.Service
+	Remote         accounts.RemoteClient
+	Updater        *update.Updater
+	D1             *d1.Client
+	AI             *ai.Gateway
+	AIUsage        *ai.UsageService
+	AIManagement   *ai.Management
+	Version        string
+	LogicalBucket  string
+	Static         http.Handler
 }
 
 type API struct {
-	deps Dependencies
+	loginLimiter loginLimiter
+	proxies      []*net.IPNet
+	deps         Dependencies
 }
 
 func New(deps Dependencies) http.Handler {
 	api := &API{deps: deps}
+	for _, address := range deps.TrustedProxies {
+		if _, network, err := net.ParseCIDR(address); err == nil {
+			api.proxies = append(api.proxies, network)
+		}
+	}
 	mux := http.NewServeMux()
+	mux.Handle("GET /api/v1/overview", api.protected(http.HandlerFunc(api.overview)))
 	mux.HandleFunc("GET /healthz", api.health)
 	mux.HandleFunc("GET /readyz", api.ready)
 	mux.HandleFunc("POST /api/v1/session", api.login)
@@ -142,7 +153,7 @@ func (a *API) ready(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) systemEndpoints(w http.ResponseWriter, r *http.Request) {
 	scheme := "http"
-	if forwardedHTTPS(r) {
+	if a.forwardedHTTPS(r) {
 		scheme = "https"
 	}
 	origin := scheme + "://" + r.Host
@@ -164,11 +175,18 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(w, r, &input); err != nil {
 		return
 	}
+	peer, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if !a.loginLimiter.allow(peer, time.Now()) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "login_throttled", "登录尝试过多，请稍后再试")
+		return
+	}
 	if err := a.deps.Auth.Authenticate(r.Context(), input.Password); err != nil {
 		a.record(r, "anonymous", "session.login", "session", "denied", nil)
 		writeError(w, http.StatusUnauthorized, "unauthenticated", "invalid administrator credentials")
 		return
 	}
+	a.loginLimiter.reset(peer)
 	session, err := a.deps.Auth.CreateSession(r.Context(), 24*time.Hour)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "could not create session")
@@ -176,7 +194,7 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookieName, Value: session.Token, Path: "/", HttpOnly: true,
-		Secure: forwardedHTTPS(r), SameSite: http.SameSiteStrictMode, Expires: session.ExpiresAt,
+		Secure: a.forwardedHTTPS(r), SameSite: http.SameSiteStrictMode, Expires: session.ExpiresAt,
 	})
 	a.record(r, "admin", "session.login", "session", "success", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"csrf_token": session.CSRFToken, "expires_at": session.ExpiresAt})
@@ -335,13 +353,11 @@ func (a *API) applyUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "update_failed", err.Error())
 		return
 	}
-	a.record(r, "admin", "system.update", "system", "success", map[string]any{"version": version})
+	a.record(r, "admin", "system.update", "system", "restarting", map[string]any{"version": version})
 	writeJSON(w, http.StatusOK, map[string]any{"status": "restarting", "version": version})
-	// 先让响应发出去，再重启进程。
-	go func() {
-		time.Sleep(800 * time.Millisecond)
-		a.deps.Updater.Restart()
-	}()
+	if a.deps.Updater.RestartReady != nil {
+		a.deps.Updater.RestartReady(version)
+	}
 }
 
 func (a *API) verifyAccount(w http.ResponseWriter, r *http.Request) {
@@ -417,7 +433,7 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -580,6 +596,8 @@ func (a *API) deleteCredentialRecord(w http.ResponseWriter, r *http.Request) {
 const r2FreeTierBytes int64 = 10_000_000_000
 
 type remoteBucketView struct {
+	UsageSource       string                  `json:"usage_source,omitempty"`
+	SampledAt         *time.Time              `json:"sampled_at,omitempty"`
 	Name              string                  `json:"name"`
 	Jurisdiction      string                  `json:"jurisdiction"`
 	CreationDate      string                  `json:"creation_date,omitempty"`
@@ -607,15 +625,19 @@ type remoteBucketListView struct {
 // remoteBucketViews merges the Cloudflare bucket list, per-bucket usage, and
 // local array membership for one account.
 func (a *API) remoteBucketViews(ctx context.Context, account accounts.Account) (remoteBucketListView, error) {
-	remote, err := a.deps.Remote.R2BucketsAllJurisdictions(ctx, account.CloudflareAccountID, account.APIToken)
-	if err != nil {
-		return remoteBucketListView{}, err
-	}
 	local, err := a.deps.R2.ListBuckets(ctx)
 	if err != nil {
 		return remoteBucketListView{}, err
 	}
 	localStats, err := a.deps.R2.ListBucketObjectStats(ctx)
+	if err != nil {
+		return remoteBucketListView{}, err
+	}
+	return a.mergeRemoteBuckets(ctx, account, local, localStats)
+}
+
+func (a *API) mergeRemoteBuckets(ctx context.Context, account accounts.Account, local []r2.PhysicalBucket, localStats map[string]r2.BucketObjectStats) (remoteBucketListView, error) {
+	remote, err := a.deps.Remote.R2BucketsAllJurisdictions(ctx, account.CloudflareAccountID, account.APIToken)
 	if err != nil {
 		return remoteBucketListView{}, err
 	}
@@ -645,6 +667,8 @@ func (a *API) remoteBucketViews(ctx context.Context, account accounts.Account) (
 	views := make([]remoteBucketView, 0, len(remote.Buckets)+2)
 	seen := make(map[string]bool, len(remote.Buckets))
 	var totalBytes int64
+	missingSample := false
+	nameCounts := remote.NameCounts()
 	for _, bucket := range remote.Buckets {
 		jurisdiction := bucket.Jurisdiction
 		if jurisdiction == "" {
@@ -661,12 +685,22 @@ func (a *API) remoteBucketViews(ctx context.Context, account accounts.Account) (
 		// The GraphQL usage dataset is keyed only by bucket name. Applying it
 		// to a same-named non-default bucket would present unverified values.
 		if usageErr == nil && jurisdiction == "default" {
-			stats := usage[bucket.Name]
-			payload, metadata, objects := stats.PayloadBytes, stats.MetadataBytes, stats.ObjectCount
-			view.PayloadBytes, view.MetadataBytes, view.ObjectCount = &payload, &metadata, &objects
-			totalBytes += payload
+			stats, ok := usage[bucket.Name]
+			if !ok || nameCounts[bucket.Name] != 1 {
+				missingSample = true
+			} else {
+				view.UsageSource = "cloudflare"
+				if !stats.SampledAt.IsZero() {
+					view.SampledAt = &stats.SampledAt
+				}
+				payload, metadata, objects := stats.PayloadBytes, stats.MetadataBytes, stats.ObjectCount
+				view.PayloadBytes, view.MetadataBytes, view.ObjectCount = &payload, &metadata, &objects
+				totalBytes += payload
+			}
 		}
 		if entry, ok := managed[key]; ok {
+			view.UsageSource = "index"
+			view.SampledAt = nil
 			stats := localStats[entry.bucket.ID]
 			payload, objects := stats.StorageBytes, stats.ObjectCount
 			view.PayloadBytes, view.ObjectCount = &payload, &objects
@@ -680,7 +714,7 @@ func (a *API) remoteBucketViews(ctx context.Context, account accounts.Account) (
 			stats := localStats[bucket.ID]
 			payload, objects := stats.StorageBytes, stats.ObjectCount
 			view := remoteBucketView{
-				Name: bucket.Name, Jurisdiction: "default", Managed: true, BucketID: bucket.ID,
+				Name: bucket.Name, Jurisdiction: "default", Managed: true, BucketID: bucket.ID, UsageSource: "index",
 				HealthStatus: bucket.HealthStatus, RemoteMissing: defaultComplete, RemoteUnknown: !defaultComplete,
 				LifecycleState: bucket.LifecycleState, DeletionJobID: bucket.DeletionJobID,
 				PayloadBytes: &payload, ObjectCount: &objects,
@@ -694,6 +728,9 @@ func (a *API) remoteBucketViews(ctx context.Context, account accounts.Account) (
 
 	summary := map[string]any{
 		"free_tier_bytes": r2FreeTierBytes,
+	}
+	if missingSample {
+		usageErr = errors.New("部分桶缺少样本或跨管辖区同名，暂不显示总量")
 	}
 	if usageErr == nil {
 		remaining := r2FreeTierBytes - totalBytes
@@ -745,24 +782,41 @@ func (a *API) r2Overview(w http.ResponseWriter, r *http.Request) {
 		remoteBucketListView
 		Error string `json:"error,omitempty"`
 	}
-	overview := make([]accountBucketsView, 0, len(items))
-	for _, item := range items {
-		entry := accountBucketsView{AccountID: item.ID, AccountName: item.Name}
-		account, err := a.deps.Accounts.Get(r.Context(), item.ID, true)
-		if err != nil {
-			entry.Error = "could not load account credentials"
-			overview = append(overview, entry)
-			continue
-		}
-		result, err := a.remoteBucketViews(r.Context(), account)
-		if err != nil {
-			entry.Error = err.Error()
-			overview = append(overview, entry)
-			continue
-		}
-		entry.remoteBucketListView = result
-		overview = append(overview, entry)
+	local, err := a.deps.R2.ListBuckets(r.Context())
+	if err != nil {
+		writeError(w, 500, "internal_error", "无法读取存储桶")
+		return
 	}
+	stats, err := a.deps.R2.ListBucketObjectStats(r.Context())
+	if err != nil {
+		writeError(w, 500, "internal_error", "无法读取存储桶统计")
+		return
+	}
+	overview := make([]accountBucketsView, len(items))
+	workers := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i, item := range items {
+		workers <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-workers }()
+			entry := &overview[i]
+			entry.AccountID, entry.AccountName = item.ID, item.Name
+			ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+			defer cancel()
+			account, e := a.deps.Accounts.Get(ctx, item.ID, true)
+			if e != nil {
+				entry.Error = "无法读取账号凭据"
+				return
+			}
+			result, e := a.mergeRemoteBuckets(ctx, account, local, stats)
+			if e != nil {
+				entry.Error = e.Error()
+				return
+			}
+			entry.remoteBucketListView = result
+		})
+	}
+	wg.Wait()
 	writeJSON(w, http.StatusOK, map[string]any{"accounts": overview})
 }
 
@@ -834,17 +888,25 @@ func (a *API) createR2Bucket(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_bucket", err.Error())
 		return
 	}
-	if _, err := a.deps.Jobs.Enqueue(r.Context(), r2.OrphanScanJobType, map[string]string{"bucket_id": bucket.ID}, 3); err != nil {
+	jobType := r2.OrphanScanJobType
+	if input.Adopted {
+		jobType = r2.AdoptBucketJobType
+	}
+	scan, _, err := a.deps.Jobs.EnqueueUnique(r.Context(), jobType, bucket.ID, "", map[string]string{"bucket_id": bucket.ID}, 3)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "bucket registered but access scan could not be scheduled")
 		return
 	}
-	if _, err := a.deps.Jobs.Enqueue(r.Context(), r2.CapacitySyncJobType,
+	if _, _, err := a.deps.Jobs.EnqueueUnique(r.Context(), r2.CapacitySyncJobType, r2.CapacitySyncJobType, "",
 		map[string]string{"source": "bucket-registration", "account_id": input.AccountID}, 6); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "bucket registered but capacity sync could not be scheduled")
 		return
 	}
 	a.record(r, "admin", "r2.bucket.create", "r2/buckets/"+bucket.ID, "success", nil)
-	writeJSON(w, http.StatusCreated, bucket)
+	writeJSON(w, http.StatusCreated, struct {
+		r2.PhysicalBucket
+		ScanJobID string `json:"scan_job_id"`
+	}{bucket, scan.ID})
 }
 
 func (a *API) deleteR2Bucket(w http.ResponseWriter, r *http.Request) {
@@ -858,7 +920,24 @@ func (a *API) deleteR2Bucket(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "bucket_deleting", "该存储桶正在删除或等待重试，暂时不能移出阵列。")
 			return
 		}
-		writeError(w, http.StatusConflict, "bucket_not_empty", "存储桶内仍有文件。请先删除桶内所有文件后再移出阵列；如需同时删除 Cloudflare 存储桶，请使用“一键清空并删除桶”。")
+		if !errors.Is(err, r2.ErrBucketInUse) {
+			writeError(w, 500, "internal_error", "无法检查存储桶引用，请检查数据库状态后重试。")
+			return
+		}
+		var objects, parts, writes, cleanups int
+		if e := a.deps.DB.QueryRowContext(r.Context(), `SELECT
+        (SELECT count(*) FROM r2_objects WHERE physical_bucket_id=?),
+        (SELECT count(*) FROM r2_multipart_uploads WHERE physical_bucket_id=?),
+        (SELECT count(*) FROM r2_write_intents WHERE target_bucket_id=? OR previous_object_id IN (SELECT object_id FROM r2_objects WHERE physical_bucket_id=?)),
+        (SELECT count(*) FROM r2_physical_cleanups WHERE physical_bucket_id=?)`, id, id, id, id, id).Scan(&objects, &parts, &writes, &cleanups); e != nil {
+			writeError(w, 500, "internal_error", "无法读取引用详情，请检查数据库")
+			return
+		}
+		code := "bucket_busy"
+		if objects > 0 {
+			code = "bucket_not_empty"
+		}
+		writeError(w, http.StatusConflict, code, fmt.Sprintf("该桶仍有关联的索引对象 %d 个、分片上传 %d 项、写入 %d 项、清理 %d 项。请先迁移对象或等待任务完成，再移出阵列。无需清空云端桶。", objects, parts, writes, cleanups))
 		return
 	}
 	a.record(r, "admin", "r2.bucket.delete", "r2/buckets/"+id, "success", nil)
@@ -894,7 +973,7 @@ func (a *API) enqueueR2BucketJob(w http.ResponseWriter, r *http.Request, jobType
 		writeError(w, http.StatusInternalServerError, "internal_error", "could not load physical bucket")
 		return
 	}
-	job, err := a.deps.Jobs.Enqueue(r.Context(), jobType, map[string]string{"bucket_id": id}, 3)
+	job, _, err := a.deps.Jobs.EnqueueUnique(r.Context(), jobType, id, "", map[string]string{"bucket_id": id}, 3)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "could not schedule R2 maintenance job")
 		return
@@ -1030,14 +1109,14 @@ func (a *API) queryD1Database(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	results, err := a.deps.D1.Query(r.Context(), input.AccountID, r.PathValue("id"), d1.QueryInput{SQL: input.SQL, Params: input.Params})
+	results, warning, err := a.deps.D1.QueryWithStatus(r.Context(), input.AccountID, r.PathValue("id"), d1.QueryInput{SQL: input.SQL, Params: input.Params})
 	if err != nil {
 		a.record(r, "admin", "d1.query", "d1/databases/"+r.PathValue("id"), "error", map[string]any{"class": int(class)})
 		writeError(w, http.StatusBadGateway, "cloudflare_error", err.Error())
 		return
 	}
 	a.record(r, "admin", "d1.query", "d1/databases/"+r.PathValue("id"), "success", map[string]any{"class": int(class)})
-	writeJSON(w, http.StatusOK, map[string]any{"class": class, "results": results})
+	writeJSON(w, http.StatusOK, map[string]any{"class": class, "results": results, "warning": warning})
 }
 
 func (a *API) d1History(w http.ResponseWriter, r *http.Request) {
@@ -1420,6 +1499,9 @@ func (a *API) protected(next http.Handler) http.Handler {
 
 func (a *API) requestContext(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+			w.Header().Set("Cache-Control", "private, no-store")
+		}
 		requestID := r.Header.Get("X-Request-ID")
 		if requestID == "" {
 			requestID = uuid.NewString()
@@ -1487,8 +1569,20 @@ func defaultQuery(value, fallback string) string {
 	return value
 }
 
-func forwardedHTTPS(r *http.Request) bool {
-	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+func (a *API) forwardedHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	for _, network := range a.proxies {
+		if network.Contains(net.ParseIP(host)) {
+			return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		}
+	}
+	return false
 }
 
 type sessionContextKey struct{}

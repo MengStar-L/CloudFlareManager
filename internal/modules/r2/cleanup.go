@@ -153,7 +153,13 @@ func (s Service) ProcessPhysicalCleanups(ctx context.Context, limit int) (int, e
 			if !strings.EqualFold(strings.Trim(remote.ETag, `"`), strings.Trim(cleanup.ExpectedETag, `"`)) {
 				return retry(fmt.Errorf("cleanup ETag mismatch for %s", cleanup.PhysicalKey))
 			}
-			_ = s.Index.RecordOperation(ctx, target.AccountID, OperationClassA)
+			mapped, err := s.Index.HasPhysicalMapping(ctx, cleanup.BucketID, cleanup.PhysicalKey)
+			if err != nil {
+				return retry(err)
+			}
+			if mapped {
+				return retry(ErrObjectConflict)
+			}
 			if err := s.Backend.Delete(ctx, target, cleanup.PhysicalKey); err != nil {
 				return retry(err)
 			}

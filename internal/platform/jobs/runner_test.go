@@ -81,3 +81,32 @@ func TestRunnerRetriesClassifiedTransientError(t *testing.T) {
 		t.Fatalf("retry timestamp = %v", pending.LeaseUntil)
 	}
 }
+
+func TestSeparateCapabilityWorker(t *testing.T) {
+	db, err := database.Open(filepath.Join(t.TempDir(), "queue.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	store := NewStore(db)
+	for _, kind := range []string{"diagnostic", "move"} {
+		if _, err := store.Enqueue(ctx, kind, nil, 3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner := NewRunner(store)
+	runner.DedicatedType = "diagnostic"
+	var order []string
+	for _, kind := range []string{"diagnostic", "move"} {
+		runner.Register(kind, func(ctx context.Context, j Job) error { order = append(order, j.Type); return nil })
+	}
+	for _, only := range []bool{false, true} {
+		if ok, e := runner.runFiltered(ctx, only); !ok || e != nil {
+			t.Fatal(ok, e)
+		}
+	}
+	if len(order) != 2 || order[0] != "move" || order[1] != "diagnostic" {
+		t.Fatal(order)
+	}
+}

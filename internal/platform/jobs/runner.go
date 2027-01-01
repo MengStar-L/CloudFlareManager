@@ -12,11 +12,13 @@ import (
 type Handler func(context.Context, Job) error
 
 type Runner struct {
-	Store       *Store
-	RetryPolicy RetryPolicy
-	Lease       time.Duration
-	Poll        time.Duration
-	Logger      *slog.Logger
+	DedicatedType string
+	BeginWork     func() (func(), bool)
+	Store         *Store
+	RetryPolicy   RetryPolicy
+	Lease         time.Duration
+	Poll          time.Duration
+	Logger        *slog.Logger
 
 	mu       sync.RWMutex
 	handlers map[string]Handler
@@ -39,12 +41,24 @@ func (r *Runner) Run(ctx context.Context) error {
 	if r.Store == nil {
 		return errors.New("job store is required")
 	}
+	if r.DedicatedType != "" {
+		var wg sync.WaitGroup
+		wg.Go(func() { r.loop(ctx, true) })
+		defer wg.Wait()
+	}
+	r.loop(ctx, false)
+	return nil
+}
+func (r *Runner) loop(ctx context.Context, only bool) {
 	poll := r.Poll
 	if poll <= 0 {
 		poll = time.Second
 	}
 	for {
-		worked, err := r.runOne(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		worked, err := r.runFiltered(ctx, only)
 		if err != nil {
 			r.logger().Error("job runner iteration failed", "error", err)
 		}
@@ -55,18 +69,28 @@ func (r *Runner) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil
+			return
 		case <-timer.C:
 		}
 	}
 }
 
 func (r *Runner) runOne(ctx context.Context) (bool, error) {
+	return r.runFiltered(ctx, false)
+}
+func (r *Runner) runFiltered(ctx context.Context, only bool) (bool, error) {
+	if r.BeginWork != nil {
+		release, ok := r.BeginWork()
+		if !ok {
+			return false, nil
+		}
+		defer release()
+	}
 	lease := r.Lease
 	if lease <= 0 {
 		lease = 2 * time.Minute
 	}
-	job, err := r.Store.Claim(ctx, lease)
+	job, err := r.Store.claim(ctx, lease, r.DedicatedType, only)
 	if err != nil || job == nil {
 		return false, err
 	}

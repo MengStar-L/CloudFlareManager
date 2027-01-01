@@ -231,13 +231,34 @@ func (s *Store) List(ctx context.Context) ([]Account, error) {
 			return nil, err
 		}
 		account.Verification = verifications[account.ID]
-		account.Capabilities, err = s.listCapabilities(ctx, account.ID)
-		if err != nil {
-			return nil, err
-		}
 		result = append(result, account)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	capabilities, err := s.db.QueryContext(ctx, "SELECT account_id,capability,available,detail,checked_at FROM account_capabilities ORDER BY account_id,capability")
+	if err != nil {
+		return nil, err
+	}
+	defer capabilities.Close()
+	byID := map[string][]Capability{}
+	for capabilities.Next() {
+		var id string
+		var item Capability
+		var t int64
+		if err := capabilities.Scan(&id, &item.Name, &item.Available, &item.Detail, &t); err != nil {
+			return nil, err
+		}
+		item.CheckedAt = time.Unix(t, 0)
+		byID[id] = append(byID[id], item)
+	}
+	for i := range result {
+		result[i].Capabilities = byID[result[i].ID]
+	}
+	return result, capabilities.Err()
 }
 
 // Read active jobs before health so a completed job cannot expose an older

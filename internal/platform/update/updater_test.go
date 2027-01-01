@@ -104,6 +104,9 @@ func TestCheckAndApplySwapsExecutable(t *testing.T) {
 	if string(backup) != "old binary" {
 		t.Fatalf("backup content = %q", backup)
 	}
+	if _, err := updater.Apply(context.Background()); err == nil || !strings.Contains(err.Error(), "already in progress") {
+		t.Fatalf("second update while restart pending: %v", err)
+	}
 }
 
 func TestApplyRejectsMissingChecksums(t *testing.T) {
@@ -188,5 +191,24 @@ func TestApplyRejectsChecksumMismatch(t *testing.T) {
 	}
 	if string(current) != "old binary" {
 		t.Fatalf("executable should be untouched, content = %q", current)
+	}
+}
+
+func TestRollbackRestoresPriorExecutable(t *testing.T) {
+	exe := filepath.Join(t.TempDir(), "program")
+	for name, body := range map[string]string{exe: "bad", exe + ".old": "good"} {
+		if err := os.WriteFile(name, []byte(body), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u := Updater{ExecutablePath: exe}
+	if err := u.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(exe); err != nil || string(data) != "good" {
+		t.Fatal(string(data), err)
+	}
+	if err := u.Rollback(); err == nil {
+		t.Fatal("unexpected second rollback")
 	}
 }

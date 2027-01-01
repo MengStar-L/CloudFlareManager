@@ -41,6 +41,8 @@ func Diagnostic(err error) string {
 		return recovery.Error()
 	}
 	switch {
+	case errors.Is(err, ErrStagingLimit):
+		return ErrStagingLimit.Error()
 	case errors.Is(err, ErrQuotaExceeded):
 		return "R2 阵列没有满足容量或操作额度限制的可写桶，请检查容量、额度和存储桶配置。"
 	case errors.Is(err, ErrBucketDeleting):

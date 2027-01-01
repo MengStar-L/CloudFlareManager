@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"time"
 
 	"github.com/cf-r2-manager/cf-r2-manager/internal/platform/accounts"
@@ -76,7 +75,8 @@ type Service struct {
 	TempDir           string
 	// ChunkBytes 是服务端强制分片的块大小：超过该大小（或长度未知）的单次
 	// PUT 会在服务端切块经 multipart 转发，本地磁盘峰值仅为单块大小。
-	ChunkBytes int64
+	ChunkBytes                               int64
+	MaxPartBytes, StagingBytes, MinFreeBytes int64
 }
 
 type AccountUsageProvider interface {
@@ -111,15 +111,11 @@ func (s Service) PutConditional(ctx context.Context, request PutRequest) (PutRes
 			return s.putChunked(ctx, backend, request)
 		}
 	}
-	file, size, digest, err := s.spool(request.Body)
+	file, size, digest, err := s.spool(request.Body, request.Size, s.chunkSize())
 	if err != nil {
 		return PutResult{}, err
 	}
-	defer func() {
-		name := file.Name()
-		_ = file.Close()
-		_ = os.Remove(name)
-	}()
+	defer removeStagedFile(file)
 	if request.Size >= 0 && request.Size != size {
 		return PutResult{}, fmt.Errorf("content length mismatch: expected %d bytes, received %d", request.Size, size)
 	}
@@ -158,24 +154,24 @@ func (s Service) PutConditional(ctx context.Context, request PutRequest) (PutRes
 	created := intent.PreviousObjectID == ""
 	target, err := s.target(ctx, intent.BucketID)
 	if err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return PutResult{}, err
 	}
 	putOptions, err := s.physicalPutOptions(ctx, intent)
 	if err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return PutResult{}, err
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return PutResult{}, err
 	}
 	if err := s.Index.ConsumeOperation(ctx, target.AccountID, OperationClassA); err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return PutResult{}, err
 	}
 	if err := s.Index.MarkWriteUploading(ctx, intent.ID, ""); err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return PutResult{}, err
 	}
 	etag, err := s.Backend.Put(ctx, target, intent.Key, file, size, request.ContentType,
@@ -233,39 +229,46 @@ func (s Service) putChunked(ctx context.Context, backend MultipartBackend, reque
 	if err != nil {
 		return PutResult{}, err
 	}
+	return s.uploadChunks(ctx, backend, request, intent)
+}
+
+// Both ordinary PUT and rebalance own a write intent and a key guard before entering.
+func (s Service) uploadChunks(ctx context.Context, backend MultipartBackend, request PutRequest, intent WriteIntent) (PutResult, error) {
 	created := intent.PreviousObjectID == ""
 	target, err := s.target(ctx, intent.BucketID)
 	if err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return PutResult{}, err
 	}
 	putOptions, err := s.physicalPutOptions(ctx, intent)
 	if err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return PutResult{}, err
 	}
 	if err := s.Index.ConsumeOperation(ctx, target.AccountID, OperationClassA); err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return PutResult{}, err
 	}
 	uploadID, err := backend.CreateMultipart(ctx, target, intent.Key, request.ContentType, upstreamWriteMetadata(request.Metadata, intent.ID))
 	if err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
-		return PutResult{}, err
-	}
-	if err := s.Index.MarkWriteUploading(ctx, intent.ID, uploadID); err != nil {
-		if abortErr := backend.AbortMultipart(ctx, target, intent.Key, uploadID); abortErr == nil || isMultipartNotFound(abortErr) {
-			_ = s.Index.AbortWrite(ctx, intent.ID)
-		} else {
-			_ = s.Index.HoldWriteForRecovery(ctx, intent.ID, uploadID)
-		}
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return PutResult{}, err
 	}
 	abort := func(reason error) {
-		_ = s.Index.MarkWriteAborting(ctx, intent.ID, uploadID)
-		if err := backend.AbortMultipart(ctx, target, intent.Key, uploadID); err == nil || isMultipartNotFound(err) {
-			_ = s.Index.AbortWrite(ctx, intent.ID)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		markErr := s.Index.MarkWriteAborting(cleanup, intent.ID, uploadID)
+		if err := backend.AbortMultipart(cleanup, target, intent.Key, uploadID); err == nil || isMultipartNotFound(err) {
+			_ = s.Index.AbortWrite(cleanup, intent.ID)
+		} else if markErr != nil {
+			_ = s.Index.HoldWriteForRecovery(cleanup, intent.ID, uploadID, errors.Join(reason, err))
+		} else {
+			_ = s.Index.recordRecoveryError(cleanup, intent.ID, err)
 		}
+	}
+	if err := s.Index.MarkWriteUploading(ctx, intent.ID, uploadID); err != nil {
+		abort(err)
+		return PutResult{}, err
 	}
 
 	hash := sha256.New()
@@ -276,7 +279,7 @@ func (s Service) putChunked(ctx context.Context, backend MultipartBackend, reque
 		partNumber int32
 	)
 	for {
-		file, partSize, _, err := s.spool(io.LimitReader(source, s.chunkSize()))
+		file, partSize, _, err := s.spool(io.LimitReader(source, s.chunkSize()), -1, s.chunkSize())
 		if err != nil {
 			abort(err)
 			return PutResult{}, err
@@ -284,6 +287,11 @@ func (s Service) putChunked(ctx context.Context, backend MultipartBackend, reque
 		if partSize == 0 && partNumber > 0 {
 			removeStagedFile(file)
 			break
+		}
+		if partNumber >= 10000 {
+			removeStagedFile(file)
+			abort(ErrInvalidPart)
+			return PutResult{}, ErrInvalidPart
 		}
 		partNumber++
 		if _, err := s.Index.EnsureWriteReservation(ctx, intent.ID, total+partSize); err != nil {
@@ -392,11 +400,17 @@ func (s Service) List(ctx context.Context, options ListOptions) (ObjectList, err
 	if err != nil {
 		return ObjectList{}, err
 	}
+	checked := make(map[string]error)
 	for index, object := range result.Objects {
-		if err := s.Index.EnsureBucketActive(ctx, object.BucketID); err != nil {
-			if errors.Is(err, ErrBucketDeleting) {
-				continue
-			}
+		err, ok := checked[object.BucketID]
+		if !ok {
+			err = s.Index.EnsureBucketActive(ctx, object.BucketID)
+			checked[object.BucketID] = err
+		}
+		if errors.Is(err, ErrBucketDeleting) {
+			continue
+		}
+		if err != nil {
 			return ObjectList{}, err
 		}
 		if validObjectETag(object.ETag) {
@@ -450,11 +464,7 @@ func (s Service) DeleteConditional(ctx context.Context, key string, conditions M
 	}
 	target, err := s.target(ctx, object.BucketID)
 	if err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
-		return err
-	}
-	if err := s.Index.ConsumeOperation(ctx, target.AccountID, OperationClassA); err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return err
 	}
 	if err := s.Backend.Delete(ctx, target, object.PhysicalKey); err != nil {
@@ -485,7 +495,7 @@ func (s Service) resolveAmbiguousDelete(ctx context.Context, intent WriteIntent,
 		return s.Index.CommitDeleteWrite(ctx, intent.ID)
 	}
 	if err == nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 	} else {
 		_ = s.Index.HoldWriteForRecovery(ctx, intent.ID, "", cause, err)
 	}
@@ -502,7 +512,10 @@ func (s Service) CopyConditional(ctx context.Context, source, destination string
 	if err != nil {
 		return PutResult{}, err
 	}
-	result, err := s.Get(ctx, source, GetOptions{
+	return s.copyVersion(ctx, object, destination, conditions)
+}
+func (s Service) copyVersion(ctx context.Context, object Object, destination string, conditions MutationConditions) (PutResult, error) {
+	result, err := s.Get(ctx, object.Key, GetOptions{
 		IfMatch: quoteETag(object.ETag), ExpectedObjectID: object.ObjectID,
 	})
 	if err != nil {
@@ -625,7 +638,7 @@ func (s Service) resolveAmbiguousWrite(ctx context.Context, intent WriteIntent, 
 		return Object{}, commitErr
 	}
 	if state == remoteWritePrevious || state == remoteWriteAbsent {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 	}
 	return Object{}, cause
 }
@@ -672,7 +685,7 @@ func (s Service) resolveInternalMultipartComplete(ctx context.Context, multipart
 		_ = s.Index.HoldWriteForRecovery(ctx, intent.ID, uploadID)
 		return Object{}, errors.Join(cause, ErrWriteRecoveryAmbiguous)
 	}
-	_ = s.Index.AbortWrite(ctx, intent.ID)
+	_ = s.abortLocalWrite(ctx, intent.ID)
 	return Object{}, cause
 }
 
@@ -680,30 +693,6 @@ func upstreamWriteMetadata(metadata map[string]string, writeID string) map[strin
 	result := userVisibleMetadata(metadata)
 	result[InternalWriteIDMetadata] = writeID
 	return result
-}
-
-func (s Service) spool(source io.Reader) (*os.File, int64, []byte, error) {
-	directory := s.TempDir
-	if directory == "" {
-		directory = os.TempDir()
-	}
-	if err := os.MkdirAll(directory, 0o750); err != nil {
-		return nil, 0, nil, err
-	}
-	file, err := os.CreateTemp(directory, ".r2-upload-*")
-	if err != nil {
-		return nil, 0, nil, err
-	}
-	_ = file.Chmod(0o600)
-	hash := sha256.New()
-	size, err := io.Copy(io.MultiWriter(file, hash), source)
-	if err != nil {
-		name := file.Name()
-		_ = file.Close()
-		_ = os.Remove(name)
-		return nil, 0, nil, fmt.Errorf("stage upload: %w", err)
-	}
-	return file, size, hash.Sum(nil), nil
 }
 
 func validatePayloadHash(expected string, actual []byte) error {
@@ -747,3 +736,9 @@ type emptyReader struct{}
 func (*emptyReader) Read([]byte) (int, error) { return 0, io.EOF }
 
 var ErrPayloadHashMismatch = errors.New("request payload hash does not match")
+
+func (s Service) abortLocalWrite(ctx context.Context, id string) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return s.Index.AbortWrite(cleanup, id)
+}

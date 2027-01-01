@@ -165,6 +165,12 @@ func (s *Store) enqueue(
 }
 
 func (s *Store) Claim(ctx context.Context, leaseDuration time.Duration) (*Job, error) {
+	return s.claim(ctx, leaseDuration, "", false)
+}
+
+// A dedicated capability worker keeps account diagnostics responsive while
+// long-running storage tasks stay serialized on the main worker.
+func (s *Store) claim(ctx context.Context, leaseDuration time.Duration, dedicated string, only bool) (*Job, error) {
 	now := time.Now()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -173,9 +179,10 @@ func (s *Store) Claim(ctx context.Context, leaseDuration time.Duration) (*Job, e
 	defer tx.Rollback()
 
 	row := tx.QueryRowContext(ctx, `SELECT id FROM jobs
-		WHERE (status = ? AND attempts < max_attempts AND (lease_until IS NULL OR lease_until <= ?)) OR
-			(status = ? AND lease_until IS NOT NULL AND lease_until <= ?)
-		ORDER BY created_at, id LIMIT 1`, StatusPending, now.Unix(), StatusRunning, now.Unix())
+		WHERE ((status = ? AND attempts < max_attempts AND (lease_until IS NULL OR lease_until <= ?)) OR
+            (status = ? AND lease_until IS NOT NULL AND lease_until <= ?))
+        AND (?='' OR (type=?)=?)
+        ORDER BY created_at,id LIMIT 1`, StatusPending, now.Unix(), StatusRunning, now.Unix(), dedicated, dedicated, only)
 	var id string
 	if err := row.Scan(&id); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

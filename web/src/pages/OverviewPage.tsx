@@ -11,28 +11,39 @@ interface AIUsageSummary {
   accounts: Array<{ estimated_used_neurons: number }>;
 }
 
+interface Summary {
+  object_count: number;
+  active_jobs: number;
+  duplicate_mappings: number;
+  recent: R2Object[];
+}
+
 export function OverviewPage() {
   const [accounts, setAccounts] = useState<Account[]>([]);
-  const [objects, setObjects] = useState<R2Object[]>([]);
+  const [summary, setSummary] = useState<Summary | null>(null);
   const [jobs, setJobs] = useState<Array<Record<string, unknown>>>([]);
+  const objects = summary?.recent ?? [];
+  const epoch = useRef(0);
   const [usage, setUsage] = useState<AIUsageSummary>({ accounts: [] });
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
 
   const load = useCallback(async () => {
+    const token = ++epoch.current;
     setError("");
     // allSettled：任一数据源失败时，其余的仍照常展示。
-    const [accountData, objectData, jobData, usageData] = await Promise.allSettled([
+    const [accountData, overviewData, jobData, usageData] = await Promise.allSettled([
       api.get<{ accounts: Account[] }>("/api/v1/accounts"),
-      api.get<{ objects: R2Object[] }>("/api/v1/r2/objects?limit=10"),
+      api.get<Summary>("/api/v1/overview"),
       api.get<{ jobs: Array<Record<string, unknown>> }>("/api/v1/jobs?limit=8"),
       api.get<AIUsageSummary>("/api/v1/ai/usage"),
     ]);
+    if (token !== epoch.current) return;
     if (accountData.status === "fulfilled") setAccounts(accountData.value.accounts ?? []);
-    if (objectData.status === "fulfilled") setObjects(objectData.value.objects ?? []);
+    if (overviewData.status === "fulfilled") setSummary(overviewData.value);
     if (jobData.status === "fulfilled") setJobs(jobData.value.jobs ?? []);
     if (usageData.status === "fulfilled") setUsage(usageData.value);
-    const failed = [accountData, objectData, jobData, usageData]
+    const failed = [accountData, overviewData, jobData, usageData]
       .filter((item): item is PromiseRejectedResult => item.status === "rejected");
     if (failed.length > 0) setError((failed[0].reason as Error).message);
     setLoading(false);
@@ -41,17 +52,17 @@ export function OverviewPage() {
   useEffect(() => { void load(); }, [load]);
 
   const neurons = usage.accounts.reduce((sum, item) => sum + Number(item.estimated_used_neurons ?? 0), 0);
-  const pendingJobs = jobs.filter((item) => item.status === "pending" || item.status === "running").length;
 
   return (
     <>
       <PageHeader title="概览" actions={<RefreshButton onRefresh={load} />} />
       {error && <ErrorBanner message={error} onClose={() => setError("")} />}
+      {!!summary?.duplicate_mappings && <div className="notice" role="alert">检测到 {summary.duplicate_mappings} 组重复物理映射。已保护相关文件，请先核对索引，勿直接删除。</div>}
       <Reveal><section className="stat-band" aria-label="关键指标">
         <Stat label="Cloudflare 账号" value={String(accounts.length)} />
-        <Stat label="索引对象" value={String(objects.length)} />
+        <Stat label="索引对象" value={String(summary?.object_count ?? "—")} />
         <Stat label="今日估算 Neurons" value={neurons.toFixed(2)} />
-        <Stat label="活动任务" value={String(pendingJobs)} />
+        <Stat label="活动任务" value={String(summary?.active_jobs ?? "—")} />
       </section></Reveal>
       <div className="two-column">
         <Reveal delay={.06}><section className="panel">
@@ -103,7 +114,7 @@ function AnimatedValue({ value }: { value: string }) {
 
   useEffect(() => {
     const next = Number(value);
-    if (reduced || !Number.isFinite(next)) { setDisplay(value); previous.current = next; return; }
+    if (reduced || !Number.isFinite(next)) { setDisplay(value); previous.current = Number.isFinite(next) ? next : 0; return; }
     const decimals = value.includes(".") ? value.split(".")[1].length : 0;
     const controls = animate(previous.current, next, {
       duration: .55,

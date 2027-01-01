@@ -467,6 +467,9 @@ func (h BucketDeletionJobs) abortRemoteMultipart(
 		if missing {
 			return nil
 		}
+		if err := h.Service.Index.RecordOperation(ctx, account.ID, OperationClassA); err != nil {
+			return err
+		}
 		page, err := h.Clear.ListRemoteMultipart(ctx, target, "", "", 1000)
 		if err != nil {
 			return classifyBucketDeletionError(err, "cloudflare_unavailable")
@@ -509,6 +512,9 @@ func (h BucketDeletionJobs) clearObjectsS3(
 		if missing {
 			return nil
 		}
+		if err := h.Service.Index.RecordOperation(ctx, account.ID, OperationClassA); err != nil {
+			return err
+		}
 		page, err := h.Clear.ListRemote(ctx, target, "", "", 1000)
 		if err != nil {
 			return classifyBucketDeletionError(err, "cloudflare_unavailable")
@@ -550,6 +556,9 @@ func (h BucketDeletionJobs) confirmNoExternalWritesS3(
 ) error {
 	missing, err := h.verifyIdentity(ctx, account, payload)
 	if err != nil || missing {
+		return err
+	}
+	if err := h.Service.Index.RecordOperation(ctx, account.ID, OperationClassA); err != nil {
 		return err
 	}
 	page, err := h.Clear.ListRemote(ctx, target, "", "", 1)

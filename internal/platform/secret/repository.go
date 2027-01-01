@@ -76,3 +76,22 @@ func aad(scope, kind, id string) []byte {
 }
 
 var ErrNotFound = errors.New("secret not found")
+
+func (c *Cipher) CheckDatabase(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, "SELECT scope,kind,id,ciphertext FROM encrypted_secrets")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var scope, kind, id string
+		var sealed []byte
+		if err := rows.Scan(&scope, &kind, &id, &sealed); err != nil {
+			return err
+		}
+		if _, err := c.Decrypt(sealed, aad(scope, kind, id)); err != nil {
+			return errors.New("备份与当前主密钥不匹配或凭据损坏，已取消恢复")
+		}
+	}
+	return rows.Err()
+}

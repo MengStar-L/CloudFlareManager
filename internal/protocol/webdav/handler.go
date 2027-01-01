@@ -1138,6 +1138,9 @@ func (h Handler) treeObjects(ctx context.Context, key string) ([]r2.Object, erro
 			return nil, err
 		}
 		for _, child := range list.Objects {
+			if !strings.HasPrefix(child.Key, prefix) {
+				return nil, r2.ErrInvalidPath
+			}
 			if child.Key == key {
 				continue
 			}
@@ -1610,7 +1613,7 @@ func objectStatusCode(err error) int {
 		return http.StatusServiceUnavailable
 	case errors.Is(err, r2.ErrObjectNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, r2.ErrQuotaExceeded):
+	case errors.Is(err, r2.ErrStagingLimit), errors.Is(err, r2.ErrQuotaExceeded):
 		return http.StatusInsufficientStorage
 	case errors.Is(err, r2.ErrR2CredentialsRequired):
 		return http.StatusServiceUnavailable
@@ -1620,7 +1623,7 @@ func objectStatusCode(err error) int {
 		return http.StatusPreconditionFailed
 	case errors.Is(err, r2.ErrConditionalRequestConflict):
 		return http.StatusConflict
-	case errors.Is(err, r2.ErrFileConflict):
+	case errors.Is(err, r2.ErrObjectConflict), errors.Is(err, r2.ErrFileConflict):
 		return http.StatusConflict
 	case errors.Is(err, r2.ErrBucketDeleting):
 		return http.StatusServiceUnavailable

@@ -20,7 +20,7 @@ let nextUploadID = 1;
 interface ContextMenuState { entry: FileEntry; x: number; y: number }
 interface MoveConflict { entry: FileEntry; destination: string }
 
-export function FilesPage({ mountID, path, onNavigate }: { mountID: string; path: string; onNavigate: (mountID: string, path: string) => void }) {
+export function FilesPage({ mountID, path, onNavigate, onPending }: { onPending: (active: boolean) => void; mountID: string; path: string; onNavigate: (mountID: string, path: string) => void }) {
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [directoryCount, setDirectoryCount] = useState(0);
   const [fileCount, setFileCount] = useState(0);
@@ -43,6 +43,20 @@ export function FilesPage({ mountID, path, onNavigate }: { mountID: string; path
   const [uploadConflictID, setUploadConflictID] = useState<number | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const loadEpoch = useRef(0);
+  const currentLocation = useRef({ mountID, path });
+  currentLocation.current = { mountID, path };
+  const hasPending = uploads.some((item) => ["queued", "uploading", "conflict"].includes(item.status));
+  useEffect(() => { onPending(hasPending); return () => onPending(false); }, [hasPending, onPending]);
+  useEffect(() => {
+    if (!hasPending) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [hasPending]);
+  useEffect(() => {
+    const controllers = uploadControllers.current;
+    return () => { for (const controller of controllers.values()) controller.abort(); };
+  }, []);
   const dragDepth = useRef(0);
   const uploadControllers = useRef(new Map<number, AbortController>());
   const startedUploads = useRef(new Set<number>());
@@ -51,8 +65,9 @@ export function FilesPage({ mountID, path, onNavigate }: { mountID: string; path
   const toast = useToast();
 
   const load = useCallback(async () => {
+    if (mountID !== currentLocation.current.mountID || path !== currentLocation.current.path) return;
     const epoch = ++loadEpoch.current;
-    setLoading(true);
+    setLoading(true); setLoadingMore(false);
     setError("");
     try {
       const query = new URLSearchParams({ path, limit: "200" });
@@ -71,19 +86,27 @@ export function FilesPage({ mountID, path, onNavigate }: { mountID: string; path
     }
   }, [mountID, path]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    setEntries([]); setNextMarker(""); setMountName(""); setLoadingMore(false);
+    setDirectoryCount(0); setFileCount(0); setContextMenu(null); setPreviewTarget(null);
+    setRenameTarget(null); setDeleteTarget(null); setDetailsTarget(null); setMoveTarget(null);
+    setMoveConflict(null); setNewFolderOpen(false);
+    void load();
+  }, [load]);
 
   async function loadMore() {
-    if (!nextMarker || loadingMore) return;
+    if (!nextMarker || loadingMore || loading) return;
+    const epoch = loadEpoch.current;
     setLoadingMore(true);
     try {
       const query = new URLSearchParams({ path, after: nextMarker, limit: "200" });
       if (mountID) query.set("mount_id", mountID);
       const data = await api.get<FileDirectoryList>(`/api/v1/files?${query}`);
+      if (epoch !== loadEpoch.current) return;
       setEntries((current) => [...current, ...(data.entries ?? [])]);
       setNextMarker(data.next_marker ?? "");
-    } catch (reason) { setError((reason as Error).message); }
-    finally { setLoadingMore(false); }
+    } catch (reason) { if (epoch === loadEpoch.current) setError((reason as Error).message); }
+    finally { if (epoch === loadEpoch.current) setLoadingMore(false); }
   }
 
   function openEntry(entry: FileEntry) {
@@ -219,7 +242,7 @@ export function FilesPage({ mountID, path, onNavigate }: { mountID: string; path
       }, controller.signal);
       setUploads((current) => current.map((currentItem) => currentItem.id === item.id ? { ...currentItem, status: "success", progress: 1, error: undefined } : currentItem));
       toast.show(`${item.file.name} 上传完成`);
-      await load();
+      if (item.mountID === mountID && item.key.slice(0, item.key.lastIndexOf("/") + 1) === path) await load();
     } catch (reason) {
       if (reason instanceof DOMException && reason.name === "AbortError") {
         setUploads((current) => current.map((currentItem) => currentItem.id === item.id ? { ...currentItem, status: "cancelled", error: undefined } : currentItem));

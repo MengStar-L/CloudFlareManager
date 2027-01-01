@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -40,6 +41,9 @@ type ReleaseInfo struct {
 }
 
 type Updater struct {
+	BeforeReplace  func(context.Context) error
+	Resume         func()
+	RestartReady   func(string)
 	Repo           string
 	CurrentVersion string
 	// BaseURL overrides the GitHub API endpoint (tests).
@@ -184,11 +188,13 @@ func (u *Updater) Apply(ctx context.Context) (string, error) {
 		u.mu.Unlock()
 		return "", fmt.Errorf("an update is already in progress")
 	}
+	installed := false
 	u.updating = true
 	u.mu.Unlock()
 	defer func() {
 		u.mu.Lock()
-		u.updating = false
+		// Keep the lock until restart. A second apply would overwrite the rollback copy.
+		u.updating = installed
 		u.mu.Unlock()
 	}()
 
@@ -225,15 +231,25 @@ func (u *Updater) Apply(ctx context.Context) (string, error) {
 
 	// 原地换刀：先把运行中的旧程序改名（运行中重命名在 Linux/Windows 都允许），
 	// 再把新程序挪到原路径；失败则回滚。
+	if u.BeforeReplace != nil {
+		if err := u.BeforeReplace(ctx); err != nil {
+			return "", err
+		}
+		defer func() {
+			if !installed && u.Resume != nil {
+				u.Resume()
+			}
+		}()
+	}
 	backup := exe + ".old"
 	_ = os.Remove(backup)
 	if err := os.Rename(exe, backup); err != nil {
 		return "", fmt.Errorf("stage current executable: %w", err)
 	}
 	if err := os.Rename(staging, exe); err != nil {
-		_ = os.Rename(backup, exe)
-		return "", fmt.Errorf("install new executable: %w", err)
+		return "", errors.Join(fmt.Errorf("install new executable: %w", err), os.Rename(backup, exe))
 	}
+	installed = true
 	if u.Logger != nil {
 		u.Logger.Info("update installed", "from", u.CurrentVersion, "to", info.LatestVersion)
 	}
@@ -357,4 +373,27 @@ func parseSemver(value string) ([3]int, bool) {
 		parts[i] = number
 	}
 	return parts, true
+}
+
+// Rollback restores only the previous executable. Data and configuration are
+// never replaced automatically.
+func (u *Updater) Rollback() error {
+	exe, err := u.executable()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(exe + ".old"); err != nil {
+		return err
+	}
+	failed := exe + ".failed-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	if err := os.Rename(exe, failed); err != nil {
+		return err
+	}
+	if err := os.Rename(exe+".old", exe); err != nil {
+		if revert := os.Rename(failed, exe); revert != nil {
+			return fmt.Errorf("rollback: %w, restoring executable: %v", err, revert)
+		}
+		return err
+	}
+	return nil
 }

@@ -89,7 +89,13 @@ func (s *Store) BeginWrite(ctx context.Context, input BeginWriteInput) (WriteInt
 	if errors.Is(err, ErrObjectNotFound) {
 		previous = Object{}
 	}
+	if input.Conditions.expectedID != "" && previous.ObjectID == "" {
+		return WriteIntent{}, ErrFileConflict
+	}
 	if previous.ObjectID != "" {
+		if err := guardPhysicalObject(ctx, tx, previous); err != nil {
+			return WriteIntent{}, err
+		}
 		if err := ensureBucketActiveQuery(ctx, tx, previous.BucketID); err != nil {
 			return WriteIntent{}, err
 		}
@@ -235,6 +241,19 @@ func (s *Store) BeginDeleteWriteConditional(ctx context.Context, key string, con
 	if err := checkMutationConditions(&object, conditions); err != nil {
 		return WriteIntent{}, Object{}, err
 	}
+	if err := guardPhysicalObject(ctx, tx, object); err != nil {
+		return WriteIntent{}, Object{}, err
+	}
+	if conditions.copiedKey != "" {
+		var safe bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM r2_objects WHERE object_key=? AND object_id=? AND state='committed')
+          AND NOT EXISTS(SELECT 1 FROM r2_write_intents WHERE object_key=?)`, conditions.copiedKey, conditions.copiedID, conditions.copiedKey).Scan(&safe); err != nil {
+			return WriteIntent{}, Object{}, err
+		}
+		if !safe {
+			return WriteIntent{}, Object{}, ErrFileConflict
+		}
+	}
 	if err := ensureBucketActiveQuery(ctx, tx, object.BucketID); err != nil {
 		return WriteIntent{}, Object{}, err
 	}
@@ -302,6 +321,7 @@ func (s *Store) selectWriteBucket(ctx context.Context, tx *sql.Tx, input BeginWr
 	accounts := make(map[string]accountState)
 	candidates := make([]Candidate, 0, len(buckets))
 	credentialBlocked := make(map[string]bool)
+	physicalConflict := make(map[string]bool)
 	requested := input.Size
 	if requested < 0 {
 		requested = 0
@@ -320,10 +340,18 @@ func (s *Store) selectWriteBucket(ctx context.Context, tx *sql.Tx, input BeginWr
 				WHERE account_id = ? AND usage_month = ?`, bucket.AccountID, usageMonth(time.Now())).Scan(&state.classA, &state.classB)
 			accounts[bucket.AccountID] = state
 		}
-		var fenced int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM r2_physical_cleanups
-			WHERE physical_bucket_id = ? AND physical_key = ?`, bucket.ID, input.Key).Scan(&fenced); err != nil {
+		// Migrated WebDAV objects can retain their original physical key while
+		// their logical key moves under a mount. Never select that location for
+		// a different logical object, including a new S3 PUT or rebalance.
+		var fenced, owned bool
+		if err := tx.QueryRowContext(ctx, `SELECT
+          EXISTS(SELECT 1 FROM r2_physical_cleanups WHERE physical_bucket_id=? AND physical_key=?),
+          EXISTS(SELECT 1 FROM r2_objects WHERE physical_bucket_id=? AND physical_key=? AND object_key<>?)`,
+			bucket.ID, input.Key, bucket.ID, input.Key, input.Key).Scan(&fenced, &owned); err != nil {
 			return Candidate{}, err
+		}
+		if owned {
+			physicalConflict[bucket.ID] = true
 		}
 		var maintenanceLocked int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM r2_bucket_maintenance_locks
@@ -336,7 +364,7 @@ func (s *Store) selectWriteBucket(ctx context.Context, tx *sql.Tx, input BeginWr
 		if accountAvailable < available {
 			available = accountAvailable
 		}
-		baseWritable := bucket.Writable && bucket.LifecycleState == BucketActive && fenced == 0 &&
+		baseWritable := bucket.Writable && bucket.LifecycleState == BucketActive && !fenced && !owned &&
 			maintenanceLocked == 0 && !bucket.UsageCheckedAt.IsZero()
 		candidate := Candidate{
 			ID: bucket.ID, AccountID: bucket.AccountID, Healthy: bucket.HealthStatus == "healthy",
@@ -358,6 +386,9 @@ func (s *Store) selectWriteBucket(ctx context.Context, tx *sql.Tx, input BeginWr
 	if input.TargetBucketID != "" {
 		for _, candidate := range candidates {
 			if candidate.ID == input.TargetBucketID {
+				if physicalConflict[candidate.ID] {
+					return Candidate{}, ErrObjectConflict
+				}
 				if !candidate.Healthy {
 					return Candidate{}, ErrBucketUnavailable
 				}
@@ -374,6 +405,9 @@ func (s *Store) selectWriteBucket(ctx context.Context, tx *sql.Tx, input BeginWr
 	}
 	selected, err := s.policy.Select(input.ObjectInput, candidates, rules)
 	if errors.Is(err, ErrQuotaExceeded) {
+		if len(physicalConflict) == len(buckets) && len(buckets) > 0 {
+			return Candidate{}, ErrObjectConflict
+		}
 		for _, blocked := range credentialBlocked {
 			if blocked {
 				return Candidate{}, ErrR2CredentialsRequired
@@ -411,7 +445,14 @@ func (s *Store) ListWriteIntents(ctx context.Context, limit int) ([]WriteIntent,
 	if limit <= 0 || limit > 10000 {
 		limit = 1000
 	}
-	rows, err := s.db.QueryContext(ctx, writeIntentSelect+" ORDER BY created_at, id LIMIT ?", limit)
+	return s.writeIntentsAfter(ctx, WriteIntent{}, limit)
+}
+func (s *Store) writeIntentsAfter(ctx context.Context, after WriteIntent, limit int) ([]WriteIntent, error) {
+	var created int64
+	if after.ID != "" {
+		created = after.CreatedAt.UnixNano()
+	}
+	rows, err := s.db.QueryContext(ctx, writeIntentSelect+" WHERE (created_at,id)>(?,?) ORDER BY created_at, id LIMIT ?", created, after.ID, limit)
 	if err != nil {
 		return nil, err
 	}

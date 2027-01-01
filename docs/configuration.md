@@ -11,8 +11,13 @@ local development.
 | `data_dir` | `/opt/CloudFlareManager/data` | Persistent application state |
 | `database_path` | `/opt/CloudFlareManager/data/manager.db` | SQLite WAL database |
 | `master_key_file` | `/opt/CloudFlareManager/data/master.key` | Fallback key source when no systemd credential is injected |
-| `listeners.http` | `0.0.0.0:14325` | Unified admin, S3, WebDAV, and OpenAI-compatible endpoint |
+| `listeners.http` | `127.0.0.1:14325` | Unified admin, S3, WebDAV, and OpenAI-compatible endpoint |
 | `listeners.metrics` | `127.0.0.1:14329` | Prometheus metrics; loopback is enforced |
+
+New installations bind to loopback. The installer flag `--remote` opts in to
+`0.0.0.0` for a newly generated configuration. It leaves existing files intact.
+If neither `listeners.http` nor the legacy `listeners.admin` is set, the new
+default applies. Set an explicit address before upgrading such an instance.
 
 The unified listener keeps every protocol on one origin. The admin console,
 S3 endpoint, and WebDAV endpoint use the listener root; the AI base URL uses
@@ -53,6 +58,13 @@ forced chunking: any single PUT larger than one chunk (or with unknown length)
 is relayed to R2 through a multipart upload, so local disk usage peaks at one
 chunk per concurrent transfer instead of the whole object. Lower it on hosts
 with small disks; note each part consumes one Class A operation.
+
+Client multipart uploads have their own limit. `r2.max_part_bytes` defaults
+to 5 GiB and caps one client part. `r2.staging_budget_bytes` defaults to
+8 GiB shared by active staged uploads. Zero selects the default for either
+setting. `r2.min_free_bytes` reserves 256 MiB on the staging volume. Setting
+it to zero disables that free-space check. Use a dedicated `r2.temp_dir`.
+On startup the server removes abandoned `.r2-upload-*` files from that directory.
 
 Unknown-length uploads reserve capacity one part at a time and never span
 physical buckets. If the selected bucket or account runs out of room, the

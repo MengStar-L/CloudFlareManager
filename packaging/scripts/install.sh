@@ -7,6 +7,7 @@
 #
 # Options:
 #   --install-dir DIR   install root (default /opt/CloudFlareManager)
+#   --remote            bind HTTP to all IPv4 interfaces on a new install
 #   --port N            unified HTTP port (default 14325)
 #   --password PASS     admin password for unattended install
 #   --binary PATH       offline mode: install this binary instead of downloading
@@ -16,12 +17,16 @@ REPO="MengStar-L/CloudFlareManager"
 INSTALL_DIR="/opt/CloudFlareManager"
 ADMIN_PORT="14325"
 ADMIN_PASSWORD=""
+BIND_HOST="127.0.0.1"
+PASS_FILE=""
+TTY_HIDDEN=0
 BINARY=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --install-dir) INSTALL_DIR="$2"; shift 2 ;;
         --port) ADMIN_PORT="$2"; shift 2 ;;
+        --remote) BIND_HOST="0.0.0.0"; shift ;;
         --password) ADMIN_PASSWORD="$2"; shift 2 ;;
         --binary) BINARY="$2"; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 1 ;;
@@ -51,7 +56,13 @@ echo "    architecture: linux/${ARCH}"
 
 # ---------- 下载并校验二进制 ----------
 WORK_DIR=$(mktemp -d)
-trap 'rm -rf "$WORK_DIR"' EXIT
+cleanup() {
+    if [ "$TTY_HIDDEN" -eq 1 ]; then stty echo || true; fi
+    if [ -n "$PASS_FILE" ]; then rm -f -- "$PASS_FILE"; fi
+    rm -rf -- "$WORK_DIR"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 if [ -n "$BINARY" ]; then
     if [ ! -f "$BINARY" ]; then
@@ -111,7 +122,7 @@ trusted_proxies:
   - ::1/128
 listeners:
   # 管理控制台、S3、WebDAV 与 AI 共用一个入口。
-  http: 0.0.0.0:${ADMIN_PORT}
+  http: $BIND_HOST:${ADMIN_PORT}
   # 指标端口强制仅监听本机。
   metrics: 127.0.0.1:14329
 r2:
@@ -119,6 +130,10 @@ r2:
   temp_dir: ${INSTALL_DIR}/data/tmp
   # 服务端强制分片块大小（字节，最小 5MiB）：大 PUT 切块转发，磁盘峰值仅一块；小磁盘可调小
   upload_chunk_bytes: 67108864
+  # 客户端单个分片上限、全局暂存预算及预留磁盘空间（字节）
+  max_part_bytes: 5368709120
+  staging_budget_bytes: 8589934592
+  min_free_bytes: 268435456
   storage_soft_limit_bytes: 9000000000
   class_a_soft_limit: 900000
   class_b_soft_limit: 9000000
@@ -178,25 +193,29 @@ EOF
 systemctl daemon-reload
 
 # ---------- 初始化管理员密码 ----------
-if [ ! -e "$INSTALL_DIR/data/manager.db" ]; then
+INIT_STATE=$(su -s /bin/sh cf-r2-manager -c "'$INSTALL_DIR/cf-r2-manager' init --check --config '$INSTALL_DIR/config.yaml'")
+if [ "$INIT_STATE" = "empty" ]; then
     if [ -z "$ADMIN_PASSWORD" ]; then
         printf "设置管理员登录密码: "
+        TTY_HIDDEN=1
         stty -echo
         read -r ADMIN_PASSWORD
         stty echo
+        TTY_HIDDEN=0
         printf "\n"
     fi
     if [ -z "$ADMIN_PASSWORD" ]; then
         echo "管理员密码不能为空" >&2
         exit 1
     fi
-    PASS_FILE="$INSTALL_DIR/data/.admin-password"
+    PASS_FILE=$(mktemp "$INSTALL_DIR/data/.admin-password.XXXXXX")
     umask 077
     printf '%s' "$ADMIN_PASSWORD" > "$PASS_FILE"
     chown cf-r2-manager:cf-r2-manager "$PASS_FILE"
     su -s /bin/sh cf-r2-manager -c \
         "'$INSTALL_DIR/cf-r2-manager' init --config '$INSTALL_DIR/config.yaml' --admin-password-file '$PASS_FILE'"
     rm -f "$PASS_FILE"
+    PASS_FILE=""
 fi
 
 systemctl enable cf-r2-manager.service >/dev/null 2>&1 || true
@@ -207,12 +226,10 @@ else
     systemctl start cf-r2-manager.service
 fi
 
-IP=$(hostname -I 2>/dev/null | awk '{ print $1 }')
-[ -n "$IP" ] || IP="<服务器IP>"
 echo ""
 echo "==> 安装完成"
-echo "    统一入口   : http://${IP}:${ADMIN_PORT}"
-echo "    AI Base URL: http://${IP}:${ADMIN_PORT}/v1"
+echo "    统一入口请查看 config.yaml 的 listeners.http，AI 路径 /v1"
+echo "    新安装默认仅本机监听。远程访问请使用 HTTPS 反向代理。"
 echo "    配置文件   : ${INSTALL_DIR}/config.yaml"
 echo "    数据目录   : ${INSTALL_DIR}/data"
 echo "    服务状态   : systemctl status cf-r2-manager"

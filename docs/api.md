@@ -72,7 +72,17 @@ bounded preview of resource names. Remove or finish those resources from the
 R2 Storage or Activity page, then retry. Account-owned AI request history does
 not block deletion and is removed with the account.
 
-## R2
+## Overview and R2
+
+`GET /api/v1/overview` returns `object_count`, `active_jobs`,
+`duplicate_mappings` and up to eight `recent` objects. Use `next_marker`
+from the object list as the next request's URL-encoded `after` value and
+keep the same prefix. Account usage has `usage_incomplete` and
+`usage_checked_at`. An incomplete sample preserves earlier estimates.
+Remote views identify `usage_source` and include `sampled_at` when available.
+If adoption is requested during enrollment, track the returned `scan_job_id`
+instead of submitting a second scan.
+
 
 - `GET|POST /api/v1/r2/buckets`
 - `DELETE /api/v1/r2/buckets/{id}`
@@ -140,6 +150,11 @@ temporarily fence the managed bucket from new S3, WebDAV, and management writes.
 - `POST /api/v1/d1/databases/{id}/backup`
 - `GET /api/v1/d1/databases/{id}/backups`
 - `POST /api/v1/d1/databases/{id}/time-travel/restore`
+
+A successful query may include a `warning` about local history persistence.
+The remote SQL has already run. Do not resubmit a write to repair history.
+Database exports have a bounded execution time and interrupted exports are
+marked failed on restart.
 
 SQL is read-only by default. Any statement not conservatively classified as a
 read requires the administrator password in the request. A Time Travel restore

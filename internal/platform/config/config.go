@@ -39,8 +39,10 @@ type R2Config struct {
 	AccountStorageSoftLimit int64  `yaml:"account_storage_soft_limit_bytes"`
 	ClassASoftLimit         int64  `yaml:"class_a_soft_limit"`
 	ClassBSoftLimit         int64  `yaml:"class_b_soft_limit"`
-	// UploadChunkBytes 是服务端强制分片的块大小；超过该值（或长度未知）的
-	// 单次 PUT 会切块经 multipart 转发，本地磁盘峰值仅为单块大小。
+	MaxPartBytes            int64  `yaml:"max_part_bytes"`
+	StagingBytes            int64  `yaml:"staging_budget_bytes"`
+	MinFreeBytes            int64  `yaml:"min_free_bytes"`
+	// UploadChunkBytes limits one server-side chunk for a large or streaming PUT.
 	UploadChunkBytes int64 `yaml:"upload_chunk_bytes"`
 }
 
@@ -57,12 +59,12 @@ func Default() Config {
 		LogLevel:       "info",
 		TrustedProxies: []string{"127.0.0.1/32"},
 		Listeners: Listeners{
-			HTTP: "0.0.0.0:14325", Metrics: "127.0.0.1:14329",
+			HTTP: "127.0.0.1:14325", Metrics: "127.0.0.1:14329",
 		},
 		R2: R2Config{
 			LogicalBucket: "storage", StorageSoftLimit: 9_000_000_000, AccountStorageSoftLimit: 9_000_000_000,
 			ClassASoftLimit: 900_000, ClassBSoftLimit: 9_000_000,
-			UploadChunkBytes: 64 << 20,
+			UploadChunkBytes: 64 << 20, MaxPartBytes: 5 << 30, StagingBytes: 8 << 30, MinFreeBytes: 256 << 20,
 		},
 		AI: AIConfig{NeuronSoftLimit: 9_000, MaxRetryAccounts: 2},
 	}
@@ -117,11 +119,19 @@ func (c Config) Validate() error {
 	if c.DataDir == "" || c.DatabasePath == "" || c.MasterKeyFile == "" {
 		return errors.New("data_dir, database_path, and master_key_file are required")
 	}
+	if c.R2.MaxPartBytes < 0 || c.R2.MaxPartBytes > 5<<30 || c.R2.MinFreeBytes < 0 || c.R2.StagingBytes < 0 || c.R2.UploadChunkBytes > 5<<30 || c.R2.UploadChunkBytes < 0 {
+		return errors.New("invalid R2 staging limits")
+	}
 	if c.R2.LogicalBucket == "" {
 		return errors.New("r2.logical_bucket is required")
 	}
 	if c.R2.StorageSoftLimit <= 0 || c.R2.AccountStorageSoftLimit <= 0 || c.R2.ClassASoftLimit <= 0 || c.R2.ClassBSoftLimit <= 0 {
 		return errors.New("R2 soft limits must be positive")
+	}
+	for _, cidr := range c.TrustedProxies {
+		if _, _, err := net.ParseCIDR(cidr); err != nil {
+			return fmt.Errorf("invalid trusted_proxies entry: %w", err)
+		}
 	}
 	for name, addr := range map[string]string{
 		"http": c.Listeners.HTTP, "metrics": c.Listeners.Metrics,

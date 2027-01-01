@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -71,10 +72,13 @@ func TestRemoteClientAcceptsBareArrayResult(t *testing.T) {
 func TestRemoteClientListsBucketsAcrossJurisdictions(t *testing.T) {
 	t.Parallel()
 
+	var mu sync.Mutex
 	seen := make(map[string]int)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		jurisdiction := r.Header.Get("cf-r2-jurisdiction")
+		mu.Lock()
 		seen[jurisdiction]++
+		mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"success": true,
 			"result": map[string]any{"buckets": []map[string]string{{
@@ -86,6 +90,8 @@ func TestRemoteClientListsBucketsAcrossJurisdictions(t *testing.T) {
 
 	client := RemoteClient{BaseURL: server.URL, Client: server.Client()}
 	result, err := client.R2BucketsAllJurisdictions(context.Background(), "account", "token")
+	mu.Lock()
+	defer mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,10 +118,13 @@ func TestRemoteClientPreservesSuccessfulJurisdictions(t *testing.T) {
 		{name: "later page fails", failed: "default", pageFailure: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			var mu sync.Mutex
 			seen := map[string]int{}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				jurisdiction := r.Header.Get("cf-r2-jurisdiction")
+				mu.Lock()
 				seen[jurisdiction]++
+				mu.Unlock()
 				if test.failed == "all" || jurisdiction == test.failed {
 					if test.pageFailure && r.URL.Query().Get("cursor") == "" {
 						_, _ = w.Write([]byte(`{"success":true,"result":{"buckets":[{"name":"partial"}]},"result_info":{"cursor":"next"}}`))
@@ -133,6 +142,8 @@ func TestRemoteClientPreservesSuccessfulJurisdictions(t *testing.T) {
 			}))
 			defer server.Close()
 			result, err := (RemoteClient{BaseURL: server.URL, Client: server.Client()}).R2BucketsAllJurisdictions(context.Background(), "account", "secret-token")
+			mu.Lock()
+			defer mu.Unlock()
 			if (err != nil) != (test.failed == "all") {
 				t.Fatalf("result = %#v, error = %v", result, err)
 			}
@@ -474,5 +485,19 @@ func assertR2RequestHeaders(t *testing.T, r *http.Request) {
 	}
 	if r.Header.Get("cf-r2-jurisdiction") != "default" {
 		t.Fatalf("jurisdiction header = %q", r.Header.Get("cf-r2-jurisdiction"))
+	}
+}
+
+func TestBucketUsageLatestSampleCanBeZero(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"viewer":{"accounts":[{"r2StorageAdaptiveGroups":[
+   {"dimensions":{"bucketName":"bucket","datetime":"2026-01-02T00:00:00Z"},"max":{"payloadSize":0,"objectCount":0}},
+   {"dimensions":{"bucketName":"bucket","datetime":"2026-01-01T00:00:00Z"},"max":{"payloadSize":120,"objectCount":2}}
+   ]}]}}}`))
+	}))
+	defer server.Close()
+	usage, err := (RemoteClient{BaseURL: server.URL, Client: server.Client()}).R2BucketUsage(context.Background(), "account", "token")
+	if err != nil || usage["bucket"].PayloadBytes != 0 || usage["bucket"].SampledAt.Day() != 2 {
+		t.Fatal(usage, err)
 	}
 }

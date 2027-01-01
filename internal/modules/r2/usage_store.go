@@ -18,17 +18,18 @@ const (
 )
 
 type AccountUsage struct {
-	AccountID      string    `json:"account_id"`
-	Month          string    `json:"usage_month"`
-	ManagedBytes   int64     `json:"managed_bytes"`
-	UnmanagedBytes int64     `json:"unmanaged_bytes"`
-	ReservedBytes  int64     `json:"reserved_bytes"`
-	StorageLimit   int64     `json:"account_storage_soft_limit_bytes"`
-	ClassAOps      int64     `json:"class_a_ops"`
-	ClassALimit    int64     `json:"class_a_soft_limit"`
-	ClassBOps      int64     `json:"class_b_ops"`
-	ClassBLimit    int64     `json:"class_b_soft_limit"`
-	UsageCheckedAt time.Time `json:"usage_checked_at"`
+	AccountID       string    `json:"account_id"`
+	Month           string    `json:"usage_month"`
+	ManagedBytes    int64     `json:"managed_bytes"`
+	UnmanagedBytes  int64     `json:"unmanaged_bytes"`
+	ReservedBytes   int64     `json:"reserved_bytes"`
+	StorageLimit    int64     `json:"account_storage_soft_limit_bytes"`
+	ClassAOps       int64     `json:"class_a_ops"`
+	ClassALimit     int64     `json:"class_a_soft_limit"`
+	ClassBOps       int64     `json:"class_b_ops"`
+	ClassBLimit     int64     `json:"class_b_soft_limit"`
+	UsageIncomplete bool      `json:"usage_incomplete"`
+	UsageCheckedAt  time.Time `json:"usage_checked_at"`
 }
 
 func usageMonth(value time.Time) string {
@@ -47,14 +48,21 @@ func (s *Store) recordOperation(ctx context.Context, accountID string, class Ope
 	if accountID == "" {
 		return errors.New("account id is required")
 	}
-	month := usageMonth(time.Now())
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := s.recordOperationTx(ctx, tx, accountID, class, enforce); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) recordOperationTx(ctx context.Context, tx *sql.Tx, accountID string, class OperationClass, enforce bool) error {
+	month := usageMonth(time.Now())
 	var classA, classB int64
-	err = tx.QueryRowContext(ctx, `SELECT class_a_ops, class_b_ops FROM r2_account_usage_monthly
+	err := tx.QueryRowContext(ctx, `SELECT class_a_ops, class_b_ops FROM r2_account_usage_monthly
 		WHERE account_id = ? AND usage_month = ?`, accountID, month).Scan(&classA, &classB)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -78,15 +86,12 @@ func (s *Store) recordOperation(ctx context.Context, accountID string, class Ope
 		account_id, usage_month, class_a_ops, class_b_ops, updated_at) VALUES(?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, usage_month) DO UPDATE SET class_a_ops = excluded.class_a_ops,
 		class_b_ops = excluded.class_b_ops, updated_at = excluded.updated_at`, accountID, month, classA, classB, now)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+	return err
 }
 
 func (s *Store) GetAccountUsage(ctx context.Context, accountID string) (AccountUsage, error) {
 	usage := AccountUsage{
-		AccountID: accountID, Month: usageMonth(time.Now()), StorageLimit: s.limits.AccountStorageBytes,
+		AccountID: accountID, Month: usageMonth(time.Now()), UsageIncomplete: true, StorageLimit: s.limits.AccountStorageBytes,
 		ClassALimit: s.limits.ClassA, ClassBLimit: s.limits.ClassB,
 	}
 	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(storage_bytes), 0),
@@ -96,8 +101,8 @@ func (s *Store) GetAccountUsage(ctx context.Context, accountID string) (AccountU
 		return AccountUsage{}, err
 	}
 	var checked int64
-	err = s.db.QueryRowContext(ctx, `SELECT unmanaged_storage_bytes, usage_checked_at
-		FROM r2_account_capacity WHERE account_id = ?`, accountID).Scan(&usage.UnmanagedBytes, &checked)
+	err = s.db.QueryRowContext(ctx, `SELECT unmanaged_storage_bytes, usage_checked_at, usage_incomplete
+		FROM r2_account_capacity WHERE account_id = ?`, accountID).Scan(&usage.UnmanagedBytes, &checked, &usage.UsageIncomplete)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return AccountUsage{}, err
 	}
@@ -120,14 +125,18 @@ func (s *Store) SetUnmanagedStorage(ctx context.Context, accountID string, bytes
 		checkedAt = time.Now()
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO r2_account_capacity(
-		account_id, unmanaged_storage_bytes, usage_checked_at, updated_at) VALUES(?, ?, ?, ?)
+		account_id, unmanaged_storage_bytes, usage_checked_at, updated_at,usage_incomplete) VALUES(?, ?, ?, ?,0)
 		ON CONFLICT(account_id) DO UPDATE SET unmanaged_storage_bytes = excluded.unmanaged_storage_bytes,
-		usage_checked_at = excluded.usage_checked_at, updated_at = excluded.updated_at`,
+		usage_checked_at = excluded.usage_checked_at, updated_at = excluded.updated_at,usage_incomplete=0`,
 		accountID, bytes, checkedAt.Unix(), time.Now().Unix())
 	return err
 }
 
 func (s *Store) ApplyAccountCapacity(ctx context.Context, accountID string, observed map[string]int64, unmanaged int64, checkedAt time.Time) error {
+	return s.applyCapacitySamples(ctx, accountID, observed, unmanaged, checkedAt, nil, true)
+}
+
+func (s *Store) applyCapacitySamples(ctx context.Context, accountID string, observed map[string]int64, unmanaged int64, checkedAt time.Time, timestamps map[string]time.Time, complete bool) error {
 	if accountID == "" || unmanaged < 0 {
 		return errors.New("account id and non-negative unmanaged storage are required")
 	}
@@ -156,8 +165,12 @@ func (s *Store) ApplyAccountCapacity(ctx context.Context, accountID string, obse
 		if remoteBytes < minimum {
 			remoteBytes = minimum
 		}
+		sample := timestamps[bucketID]
+		if sample.IsZero() {
+			sample = checkedAt
+		}
 		result, err := tx.ExecContext(ctx, `UPDATE r2_physical_buckets SET storage_bytes = ?, usage_checked_at = ?,
-			updated_at = ? WHERE id = ? AND account_id = ?`, remoteBytes, checkedAt.Unix(), time.Now().Unix(), bucketID, accountID)
+			updated_at = ? WHERE id = ? AND account_id = ?`, remoteBytes, sample.Unix(), time.Now().Unix(), bucketID, accountID)
 		if err != nil {
 			return err
 		}
@@ -165,10 +178,20 @@ func (s *Store) ApplyAccountCapacity(ctx context.Context, accountID string, obse
 			return ErrBucketNotFound
 		}
 	}
+	if !complete {
+		// A partial inventory cannot lower the last reliable estimate.
+		_, err = tx.ExecContext(ctx, `INSERT INTO r2_account_capacity(account_id,unmanaged_storage_bytes,usage_checked_at,updated_at,usage_incomplete)
+ VALUES(?,?,0,?,1) ON CONFLICT(account_id) DO UPDATE SET usage_incomplete=1,
+ unmanaged_storage_bytes=MAX(unmanaged_storage_bytes,excluded.unmanaged_storage_bytes), updated_at=excluded.updated_at`, accountID, unmanaged, time.Now().Unix())
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO r2_account_capacity(
-		account_id, unmanaged_storage_bytes, usage_checked_at, updated_at) VALUES(?, ?, ?, ?)
+		account_id, unmanaged_storage_bytes, usage_checked_at, updated_at,usage_incomplete) VALUES(?, ?, ?, ?,0)
 		ON CONFLICT(account_id) DO UPDATE SET unmanaged_storage_bytes = excluded.unmanaged_storage_bytes,
-		usage_checked_at = excluded.usage_checked_at, updated_at = excluded.updated_at`,
+		usage_checked_at = excluded.usage_checked_at, updated_at = excluded.updated_at,usage_incomplete=0`,
 		accountID, unmanaged, checkedAt.Unix(), time.Now().Unix())
 	if err != nil {
 		return err
@@ -205,7 +228,29 @@ func (s Service) SyncAccountCapacity(ctx context.Context) error {
 			continue
 		}
 		usage, err := provider.R2BucketUsage(ctx, account.CloudflareAccountID, account.APIToken)
+		var counts map[string]int
+		defaults := make(map[string]bool)
+		complete := len(usage) > 0
+		if inventory, ok := provider.(interface {
+			R2BucketsAllJurisdictions(context.Context, string, string) (accounts.RemoteBucketList, error)
+		}); ok && err == nil {
+			var list accounts.RemoteBucketList
+			list, err = inventory.R2BucketsAllJurisdictions(ctx, account.CloudflareAccountID, account.APIToken)
+			counts = list.NameCounts()
+			complete = complete && len(list.Warnings) == 0 && len(counts) == len(usage)
+			for _, item := range list.Buckets {
+				if item.Jurisdiction == "default" || item.Jurisdiction == "" {
+					defaults[item.Name] = true
+				}
+				if _, exists := usage[item.Name]; !exists || counts[item.Name] != 1 {
+					complete = false
+				}
+			}
+		}
 		if err != nil {
+			if markErr := s.Index.applyCapacitySamples(ctx, account.ID, nil, 0, time.Now(), nil, false); markErr != nil {
+				err = errors.Join(err, markErr)
+			}
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -234,21 +279,31 @@ func (s Service) SyncAccountCapacity(ctx context.Context) error {
 			continue
 		}
 		observed := make(map[string]int64, len(managedNames))
+		timestamps := make(map[string]time.Time)
 		var unmanaged int64
 		for name, item := range usage {
+			if counts != nil && counts[name] != 1 {
+				complete = false
+				continue
+			}
 			bytes := item.PayloadBytes + item.MetadataBytes
 			if bucket, ok := managedNames[name]; ok {
+				if counts != nil && !defaults[name] {
+					complete = false
+					continue
+				}
+				if !item.SampledAt.IsZero() && item.SampledAt.Before(bucket.UsageCheckedAt) {
+					continue
+				}
 				observed[bucket.ID] = bytes
+				timestamps[bucket.ID] = item.SampledAt
 			} else {
 				unmanaged += bytes
 			}
 		}
-		for _, bucket := range managedNames {
-			if _, ok := observed[bucket.ID]; !ok {
-				observed[bucket.ID] = 0
-			}
-		}
-		err = s.Index.ApplyAccountCapacity(ctx, account.ID, observed, unmanaged, time.Now())
+		// Missing analytics is unknown. Never replace a successful inventory with zero.
+		complete = complete && len(observed) == len(managedNames)
+		err = s.Index.applyCapacitySamples(ctx, account.ID, observed, unmanaged, time.Now(), timestamps, complete)
 		for _, id := range locked {
 			_ = s.Index.ReleaseBucketMaintenance(context.Background(), id)
 		}

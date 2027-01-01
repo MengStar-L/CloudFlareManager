@@ -21,13 +21,18 @@ type EntityTagSet struct {
 // MutationConditions are evaluated atomically against the committed logical
 // object before a write intent is created.
 type MutationConditions struct {
-	IfMatch           *EntityTagSet
-	IfNoneMatch       *EntityTagSet
-	IfUnmodifiedSince *time.Time
+	expectedID          string
+	copiedKey, copiedID string
+	IfMatch             *EntityTagSet
+	IfNoneMatch         *EntityTagSet
+	IfUnmodifiedSince   *time.Time
 }
 
 func checkMutationConditions(object *Object, conditions MutationConditions) error {
 	exists := object != nil
+	if exists && conditions.expectedID != "" && conditions.expectedID != object.ObjectID {
+		return ErrFileConflict
+	}
 	if conditions.IfMatch != nil {
 		if !exists || !conditions.IfMatch.stronglyMatches(object.ETag) {
 			return ErrPreconditionFailed

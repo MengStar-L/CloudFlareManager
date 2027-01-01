@@ -5,13 +5,17 @@ log_level: info
 trusted_proxies:
   - 127.0.0.1/32
 listeners:
-  http: 127.0.0.1:8080
-  metrics: 127.0.0.1:9090
+  http: 127.0.0.1:14325
+  metrics: 127.0.0.1:14329
 r2:
   logical_bucket: storage
   temp_dir: ./data/tmp
   # 服务端强制分片块大小（字节，最小 5MiB）：大 PUT 切块转发，磁盘峰值仅一块
   upload_chunk_bytes: 67108864
+  # 客户端单个分片上限、全局暂存预算及预留磁盘空间（字节）
+  max_part_bytes: 5368709120
+  staging_budget_bytes: 8589934592
+  min_free_bytes: 268435456
   storage_soft_limit_bytes: 9000000000
   account_storage_soft_limit_bytes: 9000000000
   class_a_soft_limit: 900000

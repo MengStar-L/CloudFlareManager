@@ -18,6 +18,7 @@ import (
 	"github.com/cf-r2-manager/cf-r2-manager/internal/platform/config"
 	"github.com/cf-r2-manager/cf-r2-manager/internal/platform/database"
 	"github.com/cf-r2-manager/cf-r2-manager/internal/platform/secret"
+	"github.com/cf-r2-manager/cf-r2-manager/internal/platform/update"
 	buildversion "github.com/cf-r2-manager/cf-r2-manager/internal/version"
 	"golang.org/x/term"
 )
@@ -40,7 +41,17 @@ func run(args []string, stdout, stderr io.Writer) error {
 	case "init":
 		return runInit(args[1:], stdout, stderr)
 	case "server":
-		return runServer(args[1:], stderr)
+		err := runServer(args[1:], stderr)
+		if err != nil && os.Getenv("CFM_PENDING_VERSION") != "" {
+			_ = os.Unsetenv("CFM_PENDING_VERSION")
+			u := &update.Updater{}
+			if rollbackErr := u.Rollback(); rollbackErr != nil {
+				return errors.Join(err, rollbackErr)
+			}
+			fmt.Fprintln(stderr, "new version failed startup; restarting previous executable:", err)
+			u.Restart()
+		}
+		return err
 	case "doctor":
 		return runDoctor(args[1:], stdout, stderr)
 	case "backup":
@@ -65,6 +76,7 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("init", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	configPath := flags.String("config", defaultConfigPath, "configuration file")
+	check := flags.Bool("check", false, "show initialization state without modifying data")
 	passwordFile := flags.String("admin-password-file", "", "file containing the administrator password")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -73,8 +85,22 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	state, err := database.InitializationState(context.Background(), cfg.DatabasePath)
+	if err != nil {
+		return err
+	}
+	if *check {
+		fmt.Fprintln(stdout, state)
+		return nil
+	}
+	if state == "initialized" {
+		return auth.ErrAlreadyInitialized
+	}
 	password, err := readAdminPassword(*passwordFile, stderr)
 	if err != nil {
+		return err
+	}
+	if err := auth.ValidatePassword(password); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
@@ -238,7 +264,15 @@ func runRestore(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	previous, err := database.Restore(context.Background(), *input, cfg.DatabasePath, *force)
+	key, err := secret.LoadMasterKey(secret.ResolveMasterKeyPath(cfg.MasterKeyFile))
+	if err != nil {
+		return fmt.Errorf("load restore master key: %w", err)
+	}
+	cipher, err := secret.NewCipher(key)
+	if err != nil {
+		return err
+	}
+	previous, err := database.Restore(context.Background(), *input, cfg.DatabasePath, *force, auth.CheckRestoredAdmin, cipher.CheckDatabase)
 	if err != nil {
 		return err
 	}

@@ -1,0 +1,2 @@
+ALTER TABLE d1_query_history ADD COLUMN elapsed_ms REAL NOT NULL DEFAULT 0;
+ALTER TABLE d1_backups ADD COLUMN failure_reason TEXT NOT NULL DEFAULT '';

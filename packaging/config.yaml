@@ -7,7 +7,7 @@ trusted_proxies:
   - ::1/128
 listeners:
   # 管理控制台、S3、WebDAV 与 AI 共用一个入口。
-  http: 0.0.0.0:14325
+  http: 127.0.0.1:14325
   # 指标端口强制仅监听本机。
   metrics: 127.0.0.1:14329
 r2:
@@ -15,6 +15,9 @@ r2:
   temp_dir: /opt/CloudFlareManager/data/tmp
   # 服务端强制分片块大小（字节，最小 5MiB）：大 PUT 切块转发，磁盘峰值仅一块；小磁盘可调小
   upload_chunk_bytes: 67108864
+  max_part_bytes: 5368709120
+  staging_budget_bytes: 8589934592
+  min_free_bytes: 268435456
   storage_soft_limit_bytes: 9000000000
   account_storage_soft_limit_bytes: 9000000000
   class_a_soft_limit: 900000

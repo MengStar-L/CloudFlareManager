@@ -29,6 +29,7 @@ jobs:
           npm ci
           npm run lint
           npm run build
+          npm test
       - name: Format check
         run: test -z "$(gofmt -l $(find cmd internal web -type f -name '*.go'))"
       - name: Static analysis

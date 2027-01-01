@@ -384,10 +384,14 @@ func writeFileError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusServiceUnavailable, "r2_unavailable", r2.Diagnostic(err))
 	case errors.Is(err, r2.ErrInvalidPath), errors.Is(err, r2.ErrInvalidCursor):
 		writeError(w, http.StatusBadRequest, "invalid_path", "the file path or cursor is invalid")
+	case errors.Is(err, r2.ErrObjectConflict):
+		writeError(w, http.StatusConflict, "physical_conflict", "物理存储位置已被其他索引引用，请先核对映射。")
 	case errors.Is(err, r2.ErrFileConflict):
 		writeError(w, http.StatusConflict, "file_conflict", "a file or directory already exists at the destination")
 	case errors.Is(err, r2.ErrObjectNotFound):
 		writeError(w, http.StatusNotFound, "file_not_found", "the file or directory was not found")
+	case errors.Is(err, r2.ErrStagingLimit):
+		writeError(w, http.StatusInsufficientStorage, "staging_limit", r2.ErrStagingLimit.Error())
 	case errors.Is(err, r2.ErrQuotaExceeded):
 		writeError(w, http.StatusInsufficientStorage, "storage_limit", "the R2 storage limit has been reached")
 	case errors.Is(err, r2.ErrR2CredentialsRequired):

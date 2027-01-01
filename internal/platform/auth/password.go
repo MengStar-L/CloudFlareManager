@@ -13,9 +13,15 @@ import (
 
 const minPasswordLength = 12
 
-func HashPassword(password string) (string, error) {
+func ValidatePassword(password string) error {
 	if len(password) < minPasswordLength {
-		return "", fmt.Errorf("password must be at least %d characters", minPasswordLength)
+		return fmt.Errorf("password must be at least %d characters", minPasswordLength)
+	}
+	return nil
+}
+func HashPassword(password string) (string, error) {
+	if err := ValidatePassword(password); err != nil {
+		return "", err
 	}
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
@@ -26,17 +32,25 @@ func HashPassword(password string) (string, error) {
 		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(hash)), nil
 }
 
-func VerifyPassword(encoded, password string) bool {
+func parsePasswordHash(encoded string) ([]byte, []byte, bool) {
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" || parts[2] != "v=19" || parts[3] != "m=65536,t=3,p=2" {
-		return false
+		return nil, nil, false
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil {
-		return false
+		return nil, nil, false
 	}
 	want, err := base64.RawStdEncoding.DecodeString(parts[5])
 	if err != nil || len(want) != 32 {
+		return nil, nil, false
+	}
+	return salt, want, len(salt) == 16
+}
+
+func VerifyPassword(encoded, password string) bool {
+	salt, want, ok := parsePasswordHash(encoded)
+	if !ok {
 		return false
 	}
 	got := argon2.IDKey([]byte(password), salt, 3, 64*1024, 2, 32)

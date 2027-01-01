@@ -574,7 +574,7 @@ func TestDeleteLocalR2BucketExplainsNonEmptyFailureInChinese(t *testing.T) {
 	}
 	response := fixture.request(t, http.MethodDelete, "/api/v1/r2/buckets/"+bucket.ID, nil)
 	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"code":"bucket_not_empty"`) ||
-		!strings.Contains(response.Body.String(), "请先删除桶内所有文件") || !strings.Contains(response.Body.String(), "一键清空并删除桶") {
+		!strings.Contains(response.Body.String(), "迁移对象") || strings.Contains(response.Body.String(), "请先删除桶内所有文件") {
 		t.Fatalf("response = %d %s", response.Code, response.Body.String())
 	}
 }

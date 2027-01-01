@@ -44,6 +44,17 @@ func (s *Store) InitializeAdmin(ctx context.Context, password string) error {
 	return err
 }
 
+func CheckRestoredAdmin(ctx context.Context, db *sql.DB) error {
+	var hash string
+	if err := db.QueryRowContext(ctx, "SELECT password_hash FROM admin_users WHERE id=1").Scan(&hash); err != nil {
+		return err
+	}
+	if _, _, ok := parsePasswordHash(hash); !ok {
+		return errors.New("备份中的管理员密码记录无效")
+	}
+	return nil
+}
+
 func (s *Store) Authenticate(ctx context.Context, password string) error {
 	var hash string
 	if err := s.db.QueryRowContext(ctx, "SELECT password_hash FROM admin_users WHERE id = 1").Scan(&hash); err != nil {

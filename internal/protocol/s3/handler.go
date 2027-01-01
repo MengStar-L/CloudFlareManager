@@ -432,6 +432,10 @@ func (h Handler) writeObjectError(w http.ResponseWriter, request *http.Request, 
 		writeXMLError(w, request, requestID, http.StatusServiceUnavailable, "ServiceUnavailable", r2.Diagnostic(err))
 	case errors.Is(err, r2.ErrObjectNotFound):
 		writeXMLError(w, request, requestID, http.StatusNotFound, "NoSuchKey", "The specified key does not exist")
+	case errors.Is(err, r2.ErrObjectConflict):
+		writeXMLError(w, request, requestID, http.StatusConflict, "OperationAborted", "Another logical object references this storage key")
+	case errors.Is(err, r2.ErrStagingLimit):
+		writeXMLError(w, request, requestID, http.StatusInsufficientStorage, "InsufficientStorage", "Reduce the part size or retry when staging space is available")
 	case errors.Is(err, r2.ErrQuotaExceeded):
 		writeXMLError(w, request, requestID, http.StatusInsufficientStorage, "QuotaExceeded", "The unified R2 pool soft quota is exceeded")
 	case errors.Is(err, r2.ErrR2CredentialsRequired):

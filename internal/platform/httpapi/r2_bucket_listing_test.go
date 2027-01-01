@@ -12,7 +12,7 @@ import (
 
 func TestRemoteBucketListsKeepPartialResults(t *testing.T) {
 	t.Parallel()
-	for _, failed := range []string{"fedramp", "default", "all"} {
+	for _, failed := range []string{"fedramp", "default", "us", "all"} {
 		t.Run(failed, func(t *testing.T) {
 			fixture := newR2DeletionAPIFixture(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/graphql" {
@@ -26,7 +26,7 @@ func TestRemoteBucketListsKeepPartialResults(t *testing.T) {
 					return
 				}
 				buckets := []map[string]string{}
-				if jurisdiction == "default" || jurisdiction == "eu" {
+				if jurisdiction == "default" || (jurisdiction == "eu" && failed != "us") {
 					buckets = append(buckets, map[string]string{"name": "remote"})
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": map[string]any{"buckets": buckets}})
@@ -63,10 +63,10 @@ func TestRemoteBucketListsKeepPartialResults(t *testing.T) {
 						euFound = true
 					}
 				}
-				if !localFound || !euFound {
+				if !localFound || (!euFound && failed != "us") {
 					t.Fatalf("buckets lost: %#v", result.Buckets)
 				}
-				if failed == "default" {
+				if failed == "default" || failed == "fedramp" {
 					if result.Usage["total_bytes"] != nil || result.Usage["remaining_bytes"] != nil || result.Usage["usage_error"] == nil {
 						t.Fatalf("incorrect partial totals: %#v", result.Usage)
 					}

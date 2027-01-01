@@ -260,12 +260,15 @@ func (b AWSBackend) httpClient() aws.HTTPClient {
 	if b.HTTPClient != nil {
 		return b.HTTPClient
 	}
-	return &http.Client{Timeout: 0, Transport: &http.Transport{
-		Proxy: http.ProxyFromEnvironment, MaxIdleConns: 100, MaxIdleConnsPerHost: 20,
-		IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
-		ExpectContinueTimeout: time.Second,
-	}}
+	return sharedR2Client
 }
+
+var sharedR2Client = &http.Client{Transport: &http.Transport{
+	ResponseHeaderTimeout: 2 * time.Minute,
+	Proxy:                 http.ProxyFromEnvironment, MaxIdleConns: 100, MaxIdleConnsPerHost: 20,
+	IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
+	ExpectContinueTimeout: time.Second,
+}}
 
 func classifyAWSMutationError(err error) error {
 	if err == nil {

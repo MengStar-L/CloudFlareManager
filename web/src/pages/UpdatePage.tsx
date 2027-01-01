@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useRef } from "react";
 import { Download, LoaderCircle } from "lucide-react";
 import { api } from "../api";
 import { ErrorBanner, PageHeader, RefreshButton } from "../components/UI";
@@ -32,24 +32,31 @@ export function UpdatePage() {
   useEffect(() => { void load(); }, [load]);
 
   // 更新已触发：轮询等待服务重启完成后刷新页面（新前端资源随二进制一起更新）。
-  function waitForRestart() {
+  const polling = useRef<AbortController | null>(null);
+  useEffect(() => () => polling.current?.abort(), []);
+
+  async function waitForRestart(target: string) {
     setUpdating(true);
+    const controller = new AbortController();
+    polling.current = controller;
     const started = Date.now();
-    const timer = window.setInterval(async () => {
+    while (!controller.signal.aborted && Date.now() - started < 180_000) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
       try {
-        const response = await fetch("/healthz");
-        if (response.ok) {
-          window.clearInterval(timer);
+        const options = { cache: "no-store" as const, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) };
+        const health = await fetch("/healthz", options);
+        if (!health.ok || (await health.json()).version?.replace(/^v/, "") !== target.replace(/^v/, "")) continue;
+        const ready = await fetch("/readyz", options);
+        if (ready.ok && (await ready.json()).status === "ready") {
           window.location.reload();
           return;
         }
-      } catch { /* 服务尚未恢复 */ }
-      if (Date.now() - started > 180_000) {
-        window.clearInterval(timer);
-        setUpdating(false);
-        setError("等待重启超时，请检查服务器日志后手动刷新");
-      }
-    }, 2000);
+      } catch { /* 新版本启动期间连接可能中断。 */ }
+    }
+    if (!controller.signal.aborted) {
+      setUpdating(false);
+      setError(`未确认版本 ${target} 已就绪，请检查服务日志与回滚状态。`);
+    }
   }
 
   return (
@@ -83,12 +90,12 @@ export function UpdatePage() {
         open={confirmUpdate}
         title="更新并重启"
         danger={false}
-        description={`下载 ${info?.latest_version ?? "新版本"} 并替换当前程序，随后服务将自动重启（通常需要十几秒，期间连接会短暂中断）。`}
+        description={`下载 ${info?.latest_version ?? "新版本"} 。更新期间暂停新请求，等待正在进行的传输和任务结束后重启，并核对版本与就绪状态。`}
         confirmLabel="开始更新"
         onOpenChange={setConfirmUpdate}
         onConfirm={async () => {
-          await api.post("/api/v1/system/update", {});
-          waitForRestart();
+          const response = await api.post<{ version: string }>("/api/v1/system/update", {});
+          void waitForRestart(response.version);
         }}
       />
     </>

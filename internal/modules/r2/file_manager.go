@@ -182,21 +182,20 @@ func (s *Store) ListDirectory(ctx context.Context, options DirectoryListOptions)
 		}
 		after = string(decoded)
 	}
-	args := []any{options.Path, StateCommitted, escapeLike(options.Path) + "%", options.Path}
+	args := []any{options.Path, StateCommitted, options.Path, prefixEnd(options.Path), options.Path}
 	var directoryCount, fileCount int
-	if err := s.db.QueryRowContext(ctx, directoryChildrenCTE+`
-		SELECT COALESCE(SUM(CASE WHEN is_directory = 1 THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN is_directory = 0 THEN 1 ELSE 0 END), 0) FROM children`, args...).Scan(&directoryCount, &fileCount); err != nil {
-		return DirectoryList{}, err
-	}
-
 	kind := string(options.Kind)
-	rows, err := s.db.QueryContext(ctx, directoryChildrenCTE+`
-		SELECT child, is_directory, size, content_type, etag, last_modified, sort_key
-		FROM children
-		WHERE (? = '' OR sort_key > ?)
-			AND (? = '' OR (? = 'directory' AND is_directory = 1) OR (? = 'file' AND is_directory = 0))
-		ORDER BY sort_key LIMIT ?`, append(args, after, after, kind, kind, kind, options.Limit+1)...)
+	// Aggregate once even when a kind filter or an exhausted cursor returns no children.
+	rows, err := s.db.QueryContext(ctx, directoryChildrenCTE+`,
+        totals AS (SELECT COALESCE(SUM(is_directory),0) AS dirs,
+            COUNT(*) - COALESCE(SUM(is_directory),0) AS files FROM children),
+        page AS (SELECT * FROM children WHERE (?='' OR sort_key>?)
+            AND (?='' OR (?='directory' AND is_directory=1) OR (?='file' AND is_directory=0))
+            ORDER BY sort_key LIMIT ?)
+        SELECT COALESCE(child,''),COALESCE(is_directory,0),COALESCE(size,0),COALESCE(content_type,''),
+               COALESCE(etag,''),COALESCE(last_modified,0),COALESCE(sort_key,''),dirs,files
+        FROM totals LEFT JOIN page ON TRUE ORDER BY sort_key`,
+		append(args, after, after, kind, kind, kind, options.Limit+1)...)
 	if err != nil {
 		return DirectoryList{}, err
 	}
@@ -209,8 +208,11 @@ func (s *Store) ListDirectory(ctx context.Context, options DirectoryListOptions)
 		var child, sortKey string
 		var directory bool
 		var modified int64
-		if err := rows.Scan(&child, &directory, &entry.Size, &entry.ContentType, &entry.ETag, &modified, &sortKey); err != nil {
+		if err := rows.Scan(&child, &directory, &entry.Size, &entry.ContentType, &entry.ETag, &modified, &sortKey, &directoryCount, &fileCount); err != nil {
 			return DirectoryList{}, err
+		}
+		if child == "" {
+			continue
 		}
 		entry.Name = strings.TrimSuffix(child, "/")
 		entry.Key = options.Path + child
@@ -341,19 +343,26 @@ func (s Service) MoveFile(ctx context.Context, source, destination string, overw
 	} else if !errors.Is(err, ErrObjectNotFound) {
 		return err
 	}
-	if _, err := s.Stat(ctx, destination); err == nil && !overwrite {
-		return ErrFileConflict
-	} else if err != nil && !errors.Is(err, ErrObjectNotFound) {
-		return err
-	}
 	conditions := MutationConditions{}
-	if !overwrite {
+	if existing, err := s.Stat(ctx, destination); err == nil {
+		if !overwrite {
+			return ErrFileConflict
+		}
+		conditions.expectedID = existing.ObjectID
+	} else if errors.Is(err, ErrObjectNotFound) {
 		conditions.IfNoneMatch = &EntityTagSet{Wildcard: true}
-	}
-	if _, err := s.CopyConditional(ctx, source, destination, conditions); err != nil {
+	} else {
 		return err
 	}
-	return s.Delete(ctx, source)
+	object, err := s.Stat(ctx, source)
+	if err != nil {
+		return err
+	}
+	copied, err := s.copyVersion(ctx, object, destination, conditions)
+	if err != nil {
+		return err
+	}
+	return s.DeleteConditional(ctx, source, MutationConditions{expectedID: object.ObjectID, copiedKey: destination, copiedID: copied.Object.ObjectID})
 }
 
 func (s Service) ValidateDirectoryMove(ctx context.Context, source, destination string, overwrite bool) error {
@@ -390,7 +399,7 @@ func (s Service) ValidateDirectoryMove(ctx context.Context, source, destination 
 func (s *Store) CountObjects(ctx context.Context, prefix string) (int64, error) {
 	var count int64
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM r2_objects
-		WHERE state = ? AND object_key LIKE ? ESCAPE '\'`, StateCommitted, escapeLike(prefix)+"%").Scan(&count)
+		WHERE state = ? AND object_key >= ? AND object_key < ?`, StateCommitted, prefix, prefixEnd(prefix)).Scan(&count)
 	return count, err
 }
 
@@ -449,13 +458,13 @@ const directoryChildrenCTE = `
 		SELECT object_key, size, content_type, etag, last_modified,
 			substr(object_key, length(?) + 1) AS relative
 		FROM r2_objects
-		WHERE state = ? AND object_key LIKE ? ESCAPE '\' AND object_key <> ?
+		WHERE state = ? AND object_key >= ? AND object_key < ? AND object_key <> ?
 	), classified AS (
 		SELECT CASE WHEN instr(relative, '/') > 0 THEN substr(relative, 1, instr(relative, '/')) ELSE relative END AS child,
 			CASE WHEN instr(relative, '/') > 0 THEN 1 ELSE 0 END AS is_directory,
 			size, content_type, etag, last_modified
 		FROM matching WHERE relative <> ''
-	), children AS (
+	), children AS MATERIALIZED (
 		SELECT child, is_directory,
 			CASE WHEN is_directory = 1 THEN 0 ELSE MAX(size) END AS size,
 			CASE WHEN is_directory = 1 THEN '` + DirectoryContentType + `' ELSE MAX(content_type) END AS content_type,

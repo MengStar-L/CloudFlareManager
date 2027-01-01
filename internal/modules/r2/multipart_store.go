@@ -168,11 +168,11 @@ func (s *Store) PrepareMultipartPart(ctx context.Context, uploadID string, partN
 	}
 	desiredContribution := maxInt64(size-previousSize, 0)
 	adjustment := desiredContribution - currentContribution
+	bucket, err := scanBucket(tx.QueryRowContext(ctx, bucketSelect+" WHERE id = ?", intent.BucketID))
+	if err != nil {
+		return err
+	}
 	if adjustment > 0 {
-		bucket, err := scanBucket(tx.QueryRowContext(ctx, bucketSelect+" WHERE id = ?", intent.BucketID))
-		if err != nil {
-			return err
-		}
 		var managed, reserved, unmanaged int64
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(storage_bytes), 0), COALESCE(SUM(reserved_storage_bytes), 0)
 			FROM r2_physical_buckets WHERE account_id = ?`, bucket.AccountID).Scan(&managed, &reserved); err != nil {
@@ -202,6 +202,10 @@ func (s *Store) PrepareMultipartPart(ctx context.Context, uploadID string, partN
 		ON CONFLICT(upload_id, part_number) DO UPDATE SET requested_size = excluded.requested_size,
 		updated_at = excluded.updated_at`, uploadID, partNumber, previousSize, size, now.UnixNano(), now.UnixNano())
 	if err != nil {
+		return err
+	}
+	// Roll back the part reservation as well if no Class A operation is available.
+	if err := s.recordOperationTx(ctx, tx, bucket.AccountID, OperationClassA, true); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -275,9 +279,9 @@ func (s *Store) ListMultipart(ctx context.Context, options ListMultipartOptions)
 	if options.Limit <= 0 || options.Limit > 1000 {
 		options.Limit = 1000
 	}
-	rows, err := s.db.QueryContext(ctx, multipartSelect+` WHERE status IN (?, ?) AND object_key LIKE ? ESCAPE '\'
+	rows, err := s.db.QueryContext(ctx, multipartSelect+` WHERE status IN (?, ?) AND object_key >= ? AND object_key < ?
 		AND object_key > ? ORDER BY object_key, id LIMIT ?`, MultipartActive, MultipartCompleting,
-		escapeLike(options.Prefix)+"%", options.After, options.Limit+1)
+		options.Prefix, prefixEnd(options.Prefix), options.After, options.Limit+1)
 	if err != nil {
 		return MultipartUploadList{}, err
 	}

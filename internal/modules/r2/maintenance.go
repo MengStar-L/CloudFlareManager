@@ -59,6 +59,9 @@ func (s Service) AdoptBucket(ctx context.Context, bucketID string) (report ScanR
 	}
 	var continuation string
 	for {
+		if err := s.Index.ConsumeOperation(ctx, target.AccountID, OperationClassA); err != nil {
+			return report, err
+		}
 		page, err := backend.ListRemote(ctx, target, "", continuation, 1000)
 		if err != nil {
 			return report, err
@@ -66,6 +69,9 @@ func (s Service) AdoptBucket(ctx context.Context, bucketID string) (report ScanR
 		for _, listed := range page.Objects {
 			report.Scanned++
 			report.Bytes += listed.Size
+			if err := s.Index.ConsumeOperation(ctx, target.AccountID, OperationClassB); err != nil {
+				return report, err
+			}
 			remote, err := backend.Head(ctx, target, listed.Key)
 			if err != nil {
 				return report, fmt.Errorf("read metadata for %q: %w", listed.Key, err)
@@ -122,6 +128,9 @@ func (s Service) ScanOrphans(ctx context.Context, bucketID string) (report ScanR
 	}
 	var continuation string
 	for {
+		if err := s.Index.ConsumeOperation(ctx, target.AccountID, OperationClassA); err != nil {
+			return report, err
+		}
 		page, err := backend.ListRemote(ctx, target, "", continuation, 1000)
 		if err != nil {
 			return report, err
@@ -191,21 +200,28 @@ func (s Service) recoverInterruptedState(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	intents, err := s.Index.ListWriteIntents(ctx, 10000)
-	if err != nil {
-		return err
-	}
 	var pending []error
-	for _, intent := range intents {
-		if err := s.recoverWriteIntent(ctx, backend, intent); err != nil {
-			_ = s.Index.recordRecoveryError(ctx, intent.ID, err)
-			pending = append(pending, fmt.Errorf("%s: %s", intent.Key, Diagnostic(err)))
-			if errors.Is(err, ErrR2Authentication) {
-				_ = s.Index.SetBucketHealth(context.WithoutCancel(ctx), intent.BucketID, "error")
-			}
+	var cursor WriteIntent
+	for {
+		intents, err := s.Index.writeIntentsAfter(ctx, cursor, 256)
+		if err != nil {
+			return err
 		}
-		if ctx.Err() != nil && len(pending) != 0 {
-			return &RecoveryPendingError{Failures: pending}
+		if len(intents) == 0 {
+			break
+		}
+		cursor = intents[len(intents)-1]
+		for _, intent := range intents {
+			if err := s.recoverWriteIntent(ctx, backend, intent); err != nil {
+				_ = s.Index.recordRecoveryError(ctx, intent.ID, err)
+				pending = append(pending, fmt.Errorf("%s: %s", intent.Key, Diagnostic(err)))
+				if errors.Is(err, ErrR2Authentication) {
+					_ = s.Index.SetBucketHealth(context.WithoutCancel(ctx), intent.BucketID, "error")
+				}
+			}
+			if ctx.Err() != nil && len(pending) != 0 {
+				return &RecoveryPendingError{Failures: pending}
+			}
 		}
 	}
 	if err := s.recoverUnboundLegacyMultipart(ctx); err != nil {
@@ -261,12 +277,15 @@ func (s Service) recoverWriteIntent(ctx context.Context, backend MaintenanceBack
 	if intent.Operation == WriteOperationDelete {
 		object, err := s.Index.GetObjectByID(ctx, intent.PreviousObjectID)
 		if errors.Is(err, ErrObjectNotFound) {
-			if err := s.Index.AbortWrite(ctx, intent.ID); err != nil {
+			if err := s.abortLocalWrite(ctx, intent.ID); err != nil {
 				return err
 			}
 			return s.cleanupDeletedWebDAVLocks(context.WithoutCancel(ctx), intent.Key, guard)
 		}
 		if err != nil {
+			return err
+		}
+		if err := guardPhysicalObject(ctx, s.Index.db, object); err != nil {
 			return err
 		}
 		_ = s.Index.RecordOperation(ctx, target.AccountID, OperationClassB)
@@ -285,7 +304,6 @@ func (s Service) recoverWriteIntent(ctx context.Context, backend MaintenanceBack
 			_ = s.Index.HoldWriteForRecovery(ctx, intent.ID, "")
 			return ErrWriteRecoveryAmbiguous
 		}
-		_ = s.Index.RecordOperation(ctx, target.AccountID, OperationClassA)
 		if err := s.Backend.Delete(ctx, target, object.PhysicalKey); err != nil {
 			_ = s.Index.HoldWriteForRecovery(ctx, intent.ID, "")
 			return err
@@ -382,7 +400,7 @@ func (s Service) recoverWriteIntent(ctx context.Context, backend MaintenanceBack
 		if intent.InternalMultipart && intent.UpstreamUploadID != "" {
 			return s.abortRecoveringMultipart(ctx, backend, target, intent, MultipartUpload{}, false)
 		}
-		return s.Index.AbortWrite(ctx, intent.ID)
+		return s.abortLocalWrite(ctx, intent.ID)
 	}
 	return ErrWriteRecoveryAmbiguous
 }
@@ -407,7 +425,7 @@ func (s Service) abortRecoveringMultipart(
 		if clientMultipart {
 			return s.Index.AbortClientMultipart(ctx, upload.ID)
 		}
-		return s.Index.AbortWrite(ctx, intent.ID)
+		return s.abortLocalWrite(ctx, intent.ID)
 	}
 	if err := s.Index.MarkWriteAborting(ctx, intent.ID, upstreamID); err != nil {
 		return err
@@ -428,7 +446,7 @@ func (s Service) abortRecoveringMultipart(
 	if clientMultipart {
 		return s.Index.AbortClientMultipart(ctx, upload.ID)
 	}
-	return s.Index.AbortWrite(ctx, intent.ID)
+	return s.abortLocalWrite(ctx, intent.ID)
 }
 
 func (s Service) recoverLegacyObject(ctx context.Context, backend MaintenanceBackend, object Object) error {
@@ -580,50 +598,65 @@ func (s Service) moveObject(ctx context.Context, object Object, targetBucketID s
 	if err != nil {
 		return err
 	}
+	chunked := object.Size > s.chunkSize()
+	expected := int64(1)
+	if chunked {
+		if _, err := s.multipartBackend(); err != nil {
+			return err
+		}
+		expected = 2 + (object.Size+s.chunkSize()-1)/s.chunkSize()
+		if expected > 10002 {
+			return ErrInvalidPart
+		}
+	}
 	intent, err := s.Index.BeginWrite(ctx, BeginWriteInput{ObjectInput: ObjectInput{
 		Key: object.Key, Size: object.Size, ContentType: object.ContentType, Metadata: object.Metadata,
-	}, ExpectedClassA: 1, TargetBucketID: targetBucketID})
+	}, ExpectedClassA: expected, InternalMultipart: chunked, TargetBucketID: targetBucketID, Conditions: MutationConditions{expectedID: object.ObjectID}})
 	if err != nil {
 		return err
 	}
 	sourceTarget, err := s.target(ctx, object.BucketID)
 	if err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return err
 	}
 	target, err := s.target(ctx, targetBucketID)
 	if err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return err
 	}
 	putOptions, err := s.physicalPutOptions(ctx, intent)
 	if err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return err
 	}
 	if err := s.Index.ConsumeOperation(ctx, sourceTarget.AccountID, OperationClassB); err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return err
 	}
 	result, err := s.Backend.Get(ctx, sourceTarget, object.PhysicalKey, GetOptions{IfMatch: quoteETag(object.ETag)})
 	if err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return err
 	}
 	defer result.Body.Close()
+	if chunked {
+		_, err := s.uploadChunks(ctx, s.Backend.(MultipartBackend), PutRequest{Key: object.Key, Body: result.Body, Size: object.Size, ContentType: object.ContentType, Metadata: object.Metadata}, intent)
+		return err
+	}
 	if err := s.Index.ConsumeOperation(ctx, target.AccountID, OperationClassA); err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return err
 	}
 	if err := s.Index.MarkWriteUploading(ctx, intent.ID, ""); err != nil {
-		_ = s.Index.AbortWrite(ctx, intent.ID)
+		_ = s.abortLocalWrite(ctx, intent.ID)
 		return err
 	}
 	etag, err := s.Backend.Put(ctx, target, object.Key, result.Body, object.Size, object.ContentType,
 		upstreamWriteMetadata(object.Metadata, intent.ID), putOptions)
 	if err != nil {
 		if isDefinitiveWriteRejection(err) {
-			_ = s.Index.AbortWrite(ctx, intent.ID)
+			_ = s.abortLocalWrite(ctx, intent.ID)
 			return err
 		}
 		_, resolveErr := s.resolveAmbiguousWrite(ctx, intent, target, err)

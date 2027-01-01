@@ -102,10 +102,10 @@ func (s *Store) EnsureWebDAVNamespaces(ctx context.Context, credentialIDsOldestF
 		return WebDAVNamespaceMigration{}, err
 	}
 
-	reservedPattern := escapeLike(WebDAVNamespaceRoot) + "%"
+	reservedPattern := WebDAVNamespaceRoot
 	for _, table := range []string{"r2_objects", "r2_multipart_uploads", "r2_write_intents", "webdav_locks"} {
 		var count int64
-		query := "SELECT COUNT(*) FROM " + table + " WHERE object_key LIKE ? ESCAPE '\\'"
+		query := "SELECT COUNT(*) FROM " + table + " WHERE instr(object_key, ?) = 1"
 		if err := tx.QueryRowContext(ctx, query, reservedPattern).Scan(&count); err != nil {
 			return WebDAVNamespaceMigration{}, err
 		}
@@ -370,7 +370,7 @@ func (s Service) abortNamespaceRepairUpstream(
 	if err != nil {
 		return err
 	}
-	_ = s.Index.RecordOperation(ctx, target.AccountID, OperationClassA)
+
 	err = backend.AbortMultipart(ctx, target, intent.Key, upstreamID)
 	if err != nil && !isMultipartNotFound(err) {
 		return err
@@ -411,7 +411,7 @@ func (s Service) repairWebDAVNamespaceDelete(ctx context.Context, intent WriteIn
 		if !remoteMatchesObjectVersion(object, remote) {
 			return fmt.Errorf("%w: delete intent %s remote version changed", ErrWebDAVNamespaceRepairAmbiguous, intent.ID)
 		}
-		_ = s.Index.RecordOperation(ctx, target.AccountID, OperationClassA)
+
 		deleteErr := s.Backend.Delete(ctx, target, object.PhysicalKey)
 		_ = s.Index.RecordOperation(ctx, target.AccountID, OperationClassB)
 		_, confirmErr := backend.Head(ctx, target, object.PhysicalKey)
@@ -445,8 +445,8 @@ func (s *Store) hasWebDAVNamespaceV1RawIntent(ctx context.Context, v1UpdatedAt i
 	var found int
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
 		SELECT 1 FROM r2_write_intents
-		WHERE object_key NOT LIKE ? ESCAPE '\' AND created_at < ?
-	)`, escapeLike(WebDAVNamespaceRoot)+"%", cutoff).Scan(&found)
+		WHERE instr(object_key, ?) <> 1 AND created_at < ?
+	)`, WebDAVNamespaceRoot, cutoff).Scan(&found)
 	return found != 0, err
 }
 
@@ -459,7 +459,7 @@ func (s *Store) listWebDAVNamespaceV1UnboundMultipart(
 		limit = 1000
 	}
 	rows, err := s.db.QueryContext(ctx, multipartSelect+` WHERE COALESCE(write_intent_id, '') = ''
-		AND object_key LIKE ? ESCAPE '\' ORDER BY created_at, id LIMIT ?`, escapeLike(prefix)+"%", limit)
+		AND instr(object_key, ?) = 1 ORDER BY created_at, id LIMIT ?`, prefix, limit)
 	if err != nil {
 		return nil, err
 	}

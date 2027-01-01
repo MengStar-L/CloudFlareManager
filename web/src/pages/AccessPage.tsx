@@ -41,6 +41,7 @@ function fullSecret(kind: Credential["kind"], publicID: string, secret: string) 
 export function AccessPage() {
   const [credentials, setCredentials] = useState<Credential[]>([]);
   const [endpoints, setEndpoints] = useState<ProtocolEndpoints | null>(null);
+  const [readOnly, setReadOnly] = useState(false);
   const [kind, setKind] = useState<Credential["kind"]>("s3");
   const [created, setCreated] = useState<Credential | null>(null);
   const [error, setError] = useState("");
@@ -70,7 +71,7 @@ export function AccessPage() {
     if (busy) return;
     setBusy(true);
     try {
-      const credential = await api.post<Credential>("/api/v1/credentials", { kind, name: form.get("name"), public_id: form.get("public_id"), scopes: scopes[kind] });
+      const credential = await api.post<Credential>("/api/v1/credentials", { kind, name: form.get("name"), public_id: form.get("public_id"), scopes: kind !== "ai" && readOnly ? ["r2:read"] : scopes[kind] });
       setCreated(credential); formElement.reset(); toast.show("访问密钥已创建"); await load();
     } catch (reason) { setError((reason as Error).message); }
     finally { setBusy(false); }
@@ -143,6 +144,10 @@ export function AccessPage() {
       </section>}
       <form className="form-band inline-form" onSubmit={create}>
         <SelectField label="类型" value={kind} options={kindOptions} onChange={(value) => setKind(value as Credential["kind"])} />
+        {kind !== "ai" && <SelectField label="访问权限" value={readOnly ? "read" : "write"} options={[
+          { value: "read", label: "只读 · 浏览和下载" },
+          { value: "write", label: "读写 · 包含移动和删除" },
+        ]} onChange={(value) => setReadOnly(value === "read")} />}
         <label>名称<input name="name" required /></label>
         <label>公开 ID<input name="public_id" placeholder="留空自动生成" /></label>
         <button className="primary" type="submit" disabled={busy}><Plus size={16} />创建</button>

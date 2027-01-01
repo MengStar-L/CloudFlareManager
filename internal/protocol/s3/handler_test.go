@@ -61,6 +61,21 @@ func TestHandlerPutHeadGet(t *testing.T) {
 	if getResponse.Code != http.StatusOK || getResponse.Body.String() != "hello" {
 		t.Fatalf("get response = %d %q", getResponse.Code, getResponse.Body.String())
 	}
+	handler.Auth.Resolve = func(context.Context, string) (Identity, string, error) {
+		return Identity{PublicID: accessKey, Scopes: []string{"r2:read"}}, secretKey, nil
+	}
+	for _, method := range []string{http.MethodPut, http.MethodPost, http.MethodDelete, http.MethodGet} {
+		req := signedRequest(t, method, "http://localhost/storage/docs/readme.txt", nil, accessKey, secretKey, now)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if method == http.MethodGet {
+			if response.Code != 200 || response.Body.String() != "hello" {
+				t.Errorf("read-only GET %d %q", response.Code, response.Body.String())
+			}
+		} else if response.Code != http.StatusForbidden {
+			t.Errorf("read-only %s status %d", method, response.Code)
+		}
+	}
 }
 
 func TestS3ErrorMappingsForQuotaAndWriteConflict(t *testing.T) {

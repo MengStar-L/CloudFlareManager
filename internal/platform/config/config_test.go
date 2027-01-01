@@ -79,3 +79,17 @@ func TestLoadInheritsAccountStorageLimit(t *testing.T) {
 		t.Fatalf("account storage limit = %d", cfg.R2.AccountStorageSoftLimit)
 	}
 }
+
+func TestLoopbackAndStagingDefaults(t *testing.T) {
+	defaults := Default()
+	for _, file := range []string{"../../../config.example.yaml", "../../../packaging/config.yaml"} {
+		cfg, err := Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Listeners.HTTP != "127.0.0.1:14325" || cfg.Listeners.Metrics != "127.0.0.1:14329" ||
+			cfg.R2.StagingBytes != defaults.R2.StagingBytes || cfg.R2.MinFreeBytes != defaults.R2.MinFreeBytes || cfg.R2.MaxPartBytes != defaults.R2.MaxPartBytes || cfg.R2.UploadChunkBytes != defaults.R2.UploadChunkBytes {
+			t.Fatal(file, cfg.Listeners, cfg.R2)
+		}
+	}
+}

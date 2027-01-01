@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+
 	"strings"
 	"time"
 )
@@ -104,7 +104,7 @@ func (s Service) UploadPart(ctx context.Context, request UploadPartRequest) (Mul
 	if request.Body == nil {
 		request.Body = &emptyReader{}
 	}
-	file, size, digest, err := s.spool(request.Body)
+	file, size, digest, err := s.spool(request.Body, request.Size, s.partLimit())
 	if err != nil {
 		return MultipartPart{}, err
 	}
@@ -123,9 +123,6 @@ func (s Service) UploadPart(ctx context.Context, request UploadPartRequest) (Mul
 		return MultipartPart{}, err
 	}
 	if err := s.Index.PrepareMultipartPart(ctx, upload.ID, request.PartNumber, size); err != nil {
-		return MultipartPart{}, err
-	}
-	if err := s.Index.ConsumeOperation(ctx, target.AccountID, OperationClassA); err != nil {
 		return MultipartPart{}, err
 	}
 	etag, err := backend.UploadPart(ctx, target, upload.Key, upload.UpstreamID, request.PartNumber, file, size)
@@ -186,9 +183,6 @@ func (s Service) CompleteMultipart(ctx context.Context, request CompleteMultipar
 	if err != nil {
 		return Object{}, restore(err)
 	}
-	if err := s.Index.ConsumeOperation(ctx, target.AccountID, OperationClassA); err != nil {
-		return Object{}, restore(err)
-	}
 	if err := s.Index.MarkWriteCompleting(ctx, upload.WriteIntentID, "", size); err != nil {
 		return Object{}, restore(err)
 	}
@@ -198,6 +192,9 @@ func (s Service) CompleteMultipart(ctx context.Context, request CompleteMultipar
 	}
 	putOptions, err := s.physicalPutOptions(ctx, intent)
 	if err != nil {
+		return Object{}, restore(err)
+	}
+	if err := s.Index.ConsumeOperation(ctx, target.AccountID, OperationClassA); err != nil {
 		return Object{}, restore(err)
 	}
 	etag, err := backend.CompleteMultipart(ctx, target, upload.Key, upload.UpstreamID, normalized, putOptions)
@@ -351,7 +348,6 @@ func (s Service) settleUnboundMultipart(
 	if upload.UpstreamID == "" {
 		return s.Index.DeleteMultipart(ctx, upload.ID)
 	}
-	_ = s.Index.RecordOperation(ctx, target.AccountID, OperationClassA)
 	abortErr := backend.AbortMultipart(ctx, target, physicalKey, upload.UpstreamID)
 	if abortErr == nil {
 		return s.Index.DeleteMultipart(ctx, upload.ID)
@@ -541,7 +537,6 @@ func (s Service) abortMultipartThenClassify(
 	key string,
 	uploadID string,
 ) (RemoteObject, remoteWriteState, error) {
-	_ = s.Index.RecordOperation(ctx, target.AccountID, OperationClassA)
 	if err := backend.AbortMultipart(ctx, target, key, uploadID); err != nil && !isMultipartNotFound(err) {
 		return RemoteObject{}, remoteWriteAmbiguous, err
 	}
@@ -710,13 +705,4 @@ func validateCompletedParts(requested []CompletedPart, stored []MultipartPart) (
 		normalized = append(normalized, CompletedPart{PartNumber: part.PartNumber, ETag: storedPart.ETag})
 	}
 	return size, normalized, nil
-}
-
-func removeStagedFile(file *os.File) {
-	if file == nil {
-		return
-	}
-	name := file.Name()
-	_ = file.Close()
-	_ = os.Remove(name)
 }

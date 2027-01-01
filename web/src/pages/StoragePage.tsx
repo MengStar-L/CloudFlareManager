@@ -128,6 +128,9 @@ function overviewBucketStatus(view: RemoteBucketView) {
 
 export function StoragePage() {
   const [tab, setTab] = useState<"objects" | "overview" | "buckets" | "maintenance">("objects");
+  const objectEpoch = useRef(0);
+  const [cursor, setCursor] = useState({ filter: "", after: "" });
+  const [paging, setPaging] = useState(false);
   const [objects, setObjects] = useState<R2Object[]>([]);
   const [buckets, setBuckets] = useState<Bucket[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -148,32 +151,56 @@ export function StoragePage() {
   const [overview, setOverview] = useState<AccountBucketsView[] | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
   const overviewEpoch = useRef(0);
+  const overviewFetchedAt = useRef(0);
   const [sourceBucketID, setSourceBucketID] = useState("");
   const [targetBucketID, setTargetBucketID] = useState("");
   const [unlinkTarget, setUnlinkTarget] = useState<Bucket | null>(null);
   const [remoteDeleteTarget, setRemoteDeleteTarget] = useState<RemoteDeleteTarget | null>(null);
   const [remoteDeleteInitialMode, setRemoteDeleteInitialMode] = useState<BucketDeletionMode>("empty_only");
+  const [scanIDs, setScanIDs] = useState<string[]>([]);
   const [deletionJobs, setDeletionJobs] = useState<BackgroundJob[]>([]);
   const deletionEpoch = useRef(0);
   const deletionPolling = useRef(false);
   const toast = useToast();
 
+  async function loadMoreObjects() {
+    if (paging || !cursor.after || loading) return;
+    const request = objectEpoch.current;
+    setPaging(true);
+    const query = new URLSearchParams({ limit: "500", prefix: cursor.filter, after: cursor.after });
+    try {
+      const data = await api.get<{ objects: R2Object[]; next_marker?: string }>(`/api/v1/r2/objects?${query}`);
+      if (request !== objectEpoch.current) return;
+      setObjects((current) => [...current, ...(data.objects ?? [])]);
+      setCursor({ filter: cursor.filter, after: data.next_marker ?? "" });
+    } catch (reason) {
+      if (request === objectEpoch.current) setError((reason as Error).message);
+    } finally {
+      if (request === objectEpoch.current) setPaging(false);
+    }
+  }
+
   async function load(filter = prefix) {
+    const request = ++objectEpoch.current;
+    setPaging(false);
+    setCursor({ filter, after: "" });
     try {
       const [objectData, bucketData, accountData, findingData] = await Promise.all([
-        api.get<{ objects: R2Object[] }>(`/api/v1/r2/objects?limit=500&prefix=${encodeURIComponent(filter)}`),
+        api.get<{ objects: R2Object[]; next_marker?: string }>(`/api/v1/r2/objects?limit=500&prefix=${encodeURIComponent(filter)}`),
         api.get<{ buckets: Bucket[]; account_usage: R2AccountUsage[] }>("/api/v1/r2/buckets"),
         api.get<{ accounts: Account[] }>("/api/v1/accounts"),
         api.get<{ findings: typeof findings }>("/api/v1/r2/findings?limit=500"),
       ]);
+      if (request !== objectEpoch.current) return;
+      setCursor({ filter, after: objectData.next_marker ?? "" });
       const nextAccounts = accountData.accounts ?? [];
       const nextBuckets = bucketData.buckets ?? [];
       setObjects(objectData.objects ?? []); setBuckets(nextBuckets); setAccountUsage(bucketData.account_usage ?? []); setAccounts(nextAccounts); setFindings(findingData.findings ?? []);
       setBucketAccountID((current) => nextAccounts.some((item) => item.id === current) ? current : (nextAccounts[0]?.id ?? ""));
       setSourceBucketID((current) => nextBuckets.some((item) => item.id === current) ? current : "");
       setTargetBucketID((current) => nextBuckets.some((item) => item.id === current) ? current : "");
-    } catch (reason) { setError((reason as Error).message); }
-    finally { setLoading(false); }
+    } catch (reason) { if (request === objectEpoch.current) setError((reason as Error).message); }
+    finally { if (request === objectEpoch.current) setLoading(false); }
   }
   useEffect(() => { void load(""); }, []);
 
@@ -233,8 +260,8 @@ export function StoragePage() {
 
   useEffect(() => {
     setNewBucketName("");
-    void Promise.all([loadRemote(bucketAccountID), loadDeletionJobs(bucketAccountID)]);
-  }, [bucketAccountID]);
+    if (tab === "buckets") void Promise.all([loadRemote(bucketAccountID), loadDeletionJobs(bucketAccountID)]);
+  }, [bucketAccountID, tab]);
 
   const hasActiveDeletionJobs = deletionJobs.some((job) => job.status === "pending" || job.status === "running");
   useEffect(() => {
@@ -268,13 +295,46 @@ export function StoragePage() {
     setOverviewLoading(true);
     try {
       const data = await api.get<{ accounts: AccountBucketsView[] | null }>("/api/v1/r2/overview");
-      if (epoch === overviewEpoch.current) setOverview(data.accounts ?? []);
+      if (epoch === overviewEpoch.current) {
+        overviewFetchedAt.current = Date.now();
+        setOverview(data.accounts ?? []);
+      }
     } catch (reason) { if (epoch === overviewEpoch.current) setError((reason as Error).message); }
     finally { if (epoch === overviewEpoch.current) setOverviewLoading(false); }
   }
-  useEffect(() => { if (tab === "overview") void loadOverview(); }, [tab]);
+  useEffect(() => { if (tab === "overview" && (overview === null || Date.now() - overviewFetchedAt.current > 30_000)) void loadOverview(); }, [tab, overview]);
 
   // 远程列表不可用时的手动登记回退。
+  function trackScan(id?: string) {
+    if (id) setScanIDs((current) => current.includes(id) ? current : [...current, id]);
+  }
+
+  useEffect(() => {
+    if (!scanIDs.length) return;
+    let cancelled = false;
+    let timer = window.setTimeout(async function poll() {
+      const resolved = await Promise.allSettled(scanIDs.map((id) => api.get<{ job: BackgroundJob }>(`/api/v1/jobs/${id}`)));
+      if (cancelled) return;
+      const done = new Set<string>();
+      for (const [index, response] of resolved.entries()) {
+        if (response.status === "rejected") {
+          if (response.reason?.status === 404) done.add(scanIDs[index]);
+          continue;
+        }
+        const job = response.value.job;
+        if (job.status === "failed") setError(job.error || "存储桶扫描失败，请在任务页查看详情。");
+        if (job.status === "succeeded" || job.status === "failed") done.add(job.id);
+      }
+      if (done.size) {
+        setScanIDs((items) => items.filter((id) => !done.has(id)));
+        void load();
+        if (tab === "overview") void loadOverview();
+        if (tab === "buckets") void loadRemote();
+      } else timer = window.setTimeout(poll, 2000);
+    }, 1500);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [scanIDs, tab, bucketAccountID, prefix]);
+
   async function addBucket(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const formElement = event.currentTarget;
@@ -283,8 +343,9 @@ export function StoragePage() {
     if (busy || !name) return;
     setBusy(true);
     try {
-      await api.post("/api/v1/r2/buckets", { account_id: bucketAccountID, name, adopted: form.get("adopted") === "on" });
-      formElement.reset(); toast.show("物理桶已登记"); await load();
+      const result = await api.post<{ scan_job_id?: string }>("/api/v1/r2/buckets", { account_id: bucketAccountID, name, adopted: form.get("adopted") === "on" });
+      trackScan(result.scan_job_id);
+      formElement.reset(); toast.show(form.get("adopted") === "on" ? "物理桶已登记，接管任务已创建" : "物理桶已登记"); await load();
     } catch (reason) { setError((reason as Error).message); }
     finally { setBusy(false); }
   }
@@ -309,8 +370,8 @@ export function StoragePage() {
     if (busy) return;
     setBusy(true);
     try {
-      const bucket = await api.post<{ id: string }>("/api/v1/r2/buckets", { account_id: bucketAccountID, name: view.name, adopted: true });
-      await api.post(`/api/v1/r2/buckets/${bucket.id}/adopt`, {});
+      const result = await api.post<{ scan_job_id?: string }>("/api/v1/r2/buckets", { account_id: bucketAccountID, name: view.name, adopted: true });
+      trackScan(result.scan_job_id);
       setOverview(null);
       toast.show(`${view.name} 已纳入阵列，接管扫描任务已创建`);
       await Promise.all([load(), loadRemote()]);
@@ -437,7 +498,7 @@ export function StoragePage() {
         title="R2 统一存储"
         actions={<RefreshButton onRefresh={() => Promise.all([
           load(),
-          tab === "overview" ? loadOverview() : loadRemote(),
+          tab === "overview" ? loadOverview() : tab === "buckets" ? loadRemote() : Promise.resolve(),
           tab === "buckets" ? loadDeletionJobs() : Promise.resolve(),
         ])} />}
         tabs={<Segmented
@@ -453,13 +514,16 @@ export function StoragePage() {
         />}
       />
       {error && <ErrorBanner message={error} onClose={() => setError("")} />}
+      {scanIDs.length > 0 && <div role="status" className="notice">正在扫描 {scanIDs.length} 个存储桶，完成后自动刷新。可在任务页查看进度。</div>}
       {tab === "overview" && accountUsage.length > 0 && <section className="panel">
         <div className="panel-heading"><h2>账号容量与操作额度</h2></div>
+        <p className="field-hint">容量包含预留空间，缺少采样时保留上次记录。操作次数为本程序的本月统计，账单以 Cloudflare 为准。</p>
         <div className="table-wrap"><table>
-          <thead><tr><th>账号</th><th>纳管 / 未纳管</th><th>预留</th><th>当前总量</th><th>账号上限</th><th>Class A（月）</th><th>Class B（月）</th></tr></thead>
+          <thead><tr><th>账号</th><th>纳管 / 未纳管</th><th>预留</th><th>估算总量</th><th>账号上限</th><th>Class A（月）</th><th>Class B（月）</th></tr></thead>
           <tbody>{accountUsage.map((usage) => <tr key={usage.account_id}>
             <td>{accounts.find((account) => account.id === usage.account_id)?.name ?? usage.account_id}</td>
-            <td>{formatBytes(usage.managed_bytes)} / {formatBytes(usage.unmanaged_bytes)}</td>
+            <td>{formatBytes(usage.managed_bytes)} / {usage.usage_incomplete && !usage.unmanaged_bytes && (!usage.usage_checked_at || usage.usage_checked_at.startsWith("0001")) ? "未知" : formatBytes(usage.unmanaged_bytes)}
+              <small>{usage.usage_incomplete && "样本不完整 · "}{usage.usage_checked_at && !usage.usage_checked_at.startsWith("0001") ? "上次完整核对 " + new Date(usage.usage_checked_at).toLocaleString() : "尚未完整核对"}</small></td>
             <td>{formatBytes(usage.reserved_bytes)}</td>
             <td>{formatBytes(usage.managed_bytes + usage.unmanaged_bytes + usage.reserved_bytes)}</td>
             <td>{formatBytes(usage.account_storage_soft_limit_bytes)}</td>
@@ -476,6 +540,9 @@ export function StoragePage() {
           <thead><tr><th>对象键</th><th>大小</th><th>类型</th><th>状态</th><th>更新时间</th></tr></thead>
           <tbody>{objects.map((object) => <tr key={object.key}><td className="mono"><File size={14} />{object.key}</td><td>{formatBytes(object.size)}</td><td>{object.content_type || "-"}</td><td><Status value={object.state} /></td><td>{new Date(object.last_modified).toLocaleString()}</td></tr>)}</tbody>
         </table></div>}</section>
+        {cursor.after && <div className="pagination"><span>已显示 {objects.length} 个对象</span>
+          <button type="button" disabled={paging} onClick={() => void loadMoreObjects()}>{paging ? "加载中…" : "加载更多对象"}</button>
+        </div>}
       </> : tab === "overview" ? (
         overviewLoading && overview === null ? <section className="panel"><TableSkeleton columns={4} /></section>
         : !loading && accounts.length === 0 ? <NoAccountHint />
@@ -486,7 +553,7 @@ export function StoragePage() {
             <div className="panel-heading">
               <h2>{entry.account_name}</h2>
               {usage && usage.total_bytes != null && <div className="overview-meta">
-                <span>已用 {formatBytes(usage.total_bytes)} · 免费剩余 {formatBytes(usage.remaining_bytes ?? 0)} / {formatBytes(usage.free_tier_bytes)}</span>
+                <span>默认管辖区对象数据 {formatBytes(usage.total_bytes)} · 估算剩余 {formatBytes(usage.remaining_bytes ?? 0)} / {formatBytes(usage.free_tier_bytes)}</span>
                 <span className="usage-meter"><span style={{
                   width: `${Math.min(100, (usage.total_bytes / usage.free_tier_bytes) * 100)}%`,
                   background: usage.total_bytes / usage.free_tier_bytes > 0.85 ? "var(--warning)" : undefined,
@@ -500,7 +567,7 @@ export function StoragePage() {
               <thead><tr><th>桶名称</th><th>用量</th><th>对象数</th><th>阵列状态</th></tr></thead>
               <tbody>{[...entryBuckets].sort((a, b) => Number(b.managed) - Number(a.managed) || a.name.localeCompare(b.name)).map((view) => <tr key={`${view.jurisdiction || "default"}:${view.name}`} className={view.managed ? "row-managed" : ""}>
                 <td><strong>{view.name}</strong><small>{view.creation_date && <>创建于 {new Date(view.creation_date).toLocaleDateString()} · </>}{view.jurisdiction || "default"}</small></td>
-                <td>{view.payload_bytes != null ? formatBytes(view.payload_bytes) : "—"}</td>
+                <td>{view.payload_bytes != null ? formatBytes(view.payload_bytes) : "—"}{view.usage_source === "index" ? <small>本地索引</small> : view.sampled_at && <small>采样于 {new Date(view.sampled_at).toLocaleString()}</small>}</td>
                 <td>{view.object_count != null ? view.object_count.toLocaleString() : "—"}</td>
                 <td>{overviewBucketStatus(view)}</td>
               </tr>)}</tbody>
@@ -521,20 +588,20 @@ export function StoragePage() {
             <thead><tr><th>桶名称</th><th>账号</th><th>实际 / 预留</th><th>状态</th><th /></tr></thead>
             <tbody>{buckets.map((bucket) => {
               const active = !bucket.lifecycle_state || bucket.lifecycle_state === "active";
-              return <tr key={bucket.id}><td><strong>{bucket.name}</strong></td><td>{accounts.find((item) => item.id === bucket.account_id)?.name ?? bucket.account_id}</td><td>{formatBytes(bucket.storage_bytes)} / {formatBytes(bucket.reserved_storage_bytes)}</td><td><Status value={bucket.lifecycle_state === "deleting" ? "running" : bucket.lifecycle_state === "delete_failed" ? "error" : bucket.health_status} label={bucket.lifecycle_state === "deleting" ? "正在删除" : bucket.lifecycle_state === "delete_failed" ? "删除失败" : undefined} /></td><td><div className="row-actions"><button className="icon-button" title="接管扫描" disabled={busy || !active} onClick={() => void schedule(`/api/v1/r2/buckets/${bucket.id}/adopt`)}><FolderInput size={15} /></button><button className="icon-button" title="孤立对象扫描" disabled={busy || !active} onClick={() => void schedule(`/api/v1/r2/buckets/${bucket.id}/orphans/scan`)}><ScanSearch size={15} /></button><button className="icon-button" title="仅移出阵列，不删除 Cloudflare 中的桶" disabled={!active} onClick={() => setUnlinkTarget(bucket)}><Unlink size={15} /></button></div></td></tr>;
+              return <tr key={bucket.id}><td><strong>{bucket.name}</strong></td><td>{accounts.find((item) => item.id === bucket.account_id)?.name ?? bucket.account_id}</td><td>{formatBytes(bucket.storage_bytes)} / {formatBytes(bucket.reserved_storage_bytes)}<small>{bucket.usage_checked_at && !bucket.usage_checked_at.startsWith("0001") ? "上次核对 " + new Date(bucket.usage_checked_at).toLocaleString() : "尚未核对"}</small></td><td><Status value={bucket.lifecycle_state === "deleting" ? "running" : bucket.lifecycle_state === "delete_failed" ? "error" : bucket.health_status} label={bucket.lifecycle_state === "deleting" ? "正在删除" : bucket.lifecycle_state === "delete_failed" ? "删除失败" : undefined} /></td><td><div className="row-actions"><button className="icon-button" title="接管扫描" disabled={busy || !active} onClick={() => void schedule(`/api/v1/r2/buckets/${bucket.id}/adopt`)}><FolderInput size={15} /></button><button className="icon-button" title="孤立对象扫描" disabled={busy || !active} onClick={() => void schedule(`/api/v1/r2/buckets/${bucket.id}/orphans/scan`)}><ScanSearch size={15} /></button><button className="icon-button" title="仅移出阵列，不删除 Cloudflare 中的桶" disabled={!active} onClick={() => setUnlinkTarget(bucket)}><Unlink size={15} /></button></div></td></tr>;
             })}</tbody>
           </table></div>}</section>
         </> : <>
           {usageSummary && <Reveal><section className="stat-band" aria-label="存储用量">
             <div className="stat">
-              <span>已用空间</span>
+              <span>默认管辖区对象数据</span>
               <strong>{usageSummary.total_bytes != null ? formatBytes(usageSummary.total_bytes) : "—"}</strong>
               {usageSummary.total_bytes != null && <span className="usage-meter"><span style={{
                 width: `${Math.min(100, (usageSummary.total_bytes / usageSummary.free_tier_bytes) * 100)}%`,
                 background: usageSummary.total_bytes / usageSummary.free_tier_bytes > 0.85 ? "var(--warning)" : undefined,
               }} /></span>}
             </div>
-            <div className="stat"><span>免费额度剩余（共 {formatBytes(usageSummary.free_tier_bytes)}）</span><strong>{usageSummary.remaining_bytes != null ? formatBytes(usageSummary.remaining_bytes) : "—"}</strong></div>
+            <div className="stat"><span>估算剩余额度（共 {formatBytes(usageSummary.free_tier_bytes)}）</span><strong>{usageSummary.remaining_bytes != null ? formatBytes(usageSummary.remaining_bytes) : "—"}</strong></div>
             <div className="stat"><span>{remoteWarnings.length ? "已获取 / 已登记的桶" : "存储桶"}</span><strong>{remoteList.length}</strong></div>
             <div className="stat"><span>阵列内</span><strong>{remoteList.filter((item) => item.managed).length}</strong></div>
           </section></Reveal>}
@@ -570,7 +637,7 @@ export function StoragePage() {
                 return <tr key={`${jurisdiction}:${view.name}`}>
                   <td><strong>{view.name}</strong>{view.creation_date && <small>创建于 {new Date(view.creation_date).toLocaleDateString()}</small>}</td>
                   <td><span className="mono">{jurisdiction}</span></td>
-                  <td>{view.payload_bytes != null ? formatBytes(view.payload_bytes) : "—"}</td>
+                  <td>{view.payload_bytes != null ? formatBytes(view.payload_bytes) : "—"}{view.usage_source === "index" ? <small>本地索引</small> : view.sampled_at && <small>采样于 {new Date(view.sampled_at).toLocaleString()}</small>}</td>
                   <td>{view.object_count != null ? view.object_count.toLocaleString() : "—"}</td>
                   <td>{renderRemoteBucketStatus(view)}{showSeparateDeleteReason && <small id={deleteReasonID} className="bucket-action-reason">{deleteDisabledReason}</small>}</td>
                   <td><div className="row-actions">

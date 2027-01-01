@@ -344,6 +344,36 @@ func readLimited(source io.Reader, limit int64) ([]byte, error) {
 }
 
 func (g Gateway) record(ctx context.Context, credentialID, accountID, model string, status int, measurement UsageMeasurement, duration time.Duration, requestErr error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	for attempt := 0; ; attempt++ {
+		err := g.persistUsage(ctx, credentialID, accountID, model, status, measurement, duration, requestErr)
+		if err == nil {
+			return
+		}
+		// Retry only transient SQLite lock failures. Replaying any other failure
+		// could double count an operation whose commit outcome is uncertain.
+		var coded interface{ Code() int }
+		if attempt >= 2 || ctx.Err() != nil || !errors.As(err, &coded) || (coded.Code()&0xff != 5 && coded.Code()&0xff != 6) {
+			slog.Error("AI usage and request log could not be saved", "account_id", accountID, "error", err)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			slog.Error("AI usage persistence timed out", "account_id", accountID)
+			return
+		case <-time.After(time.Duration(attempt+1) * 50 * time.Millisecond):
+		}
+	}
+}
+
+func (g Gateway) persistUsage(ctx context.Context, credentialID, accountID, model string, status int, measurement UsageMeasurement, duration time.Duration, requestErr error) error {
+	tx, err := g.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
 	errorCount := 0
 	errorClass := ""
 	if requestErr != nil || status >= 400 {
@@ -357,7 +387,7 @@ func (g Gateway) record(ctx context.Context, credentialID, accountID, model stri
 			errorClass = fmt.Sprintf("http_%d", status)
 		}
 	}
-	_, _ = g.DB.ExecContext(ctx, `INSERT INTO ai_usage_daily(
+	_, err = tx.ExecContext(ctx, `INSERT INTO ai_usage_daily(
 		account_id, usage_date, estimated_neurons, input_tokens, output_tokens, requests, errors, latency_ms_total)
 		VALUES(?, ?, ?, ?, ?, 1, ?, ?)
 		ON CONFLICT(account_id, usage_date) DO UPDATE SET
@@ -365,15 +395,22 @@ func (g Gateway) record(ctx context.Context, credentialID, accountID, model stri
 		input_tokens = input_tokens + excluded.input_tokens,
 		output_tokens = output_tokens + excluded.output_tokens,
 		requests = requests + 1, errors = errors + excluded.errors,
-		latency_ms_total = latency_ms_total + excluded.latency_ms_total`, accountID, time.Now().UTC().Format("2006-01-02"),
+		latency_ms_total = latency_ms_total + excluded.latency_ms_total`, accountID, now.Format("2006-01-02"),
 		measurement.Neurons, measurement.InputTokens, measurement.OutputTokens, errorCount, float64(duration.Microseconds())/1000)
-	_, _ = g.DB.ExecContext(ctx, `INSERT INTO ai_request_logs(
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO ai_request_logs(
 		id, protocol_credential_id, account_id, model, status_code, input_tokens, output_tokens,
 		estimated_neurons, duration_ms, error_class, created_at, neuron_estimation_source)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		uuid.NewString(), nullableString(credentialID), accountID, model, status, measurement.InputTokens,
 		measurement.OutputTokens, measurement.Neurons, float64(duration.Microseconds())/1000, errorClass,
-		time.Now().UnixNano(), measurement.Source)
+		now.UnixNano(), measurement.Source)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (g Gateway) measure(model string, usage TokenUsage, success bool) UsageMeasurement {

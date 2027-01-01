@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
 
@@ -108,48 +110,136 @@ func Backup(ctx context.Context, db *sql.DB, destination string) error {
 	return nil
 }
 
-func Restore(ctx context.Context, source, destination string, replace bool) (string, error) {
+func Restore(ctx context.Context, source, destination string, replace bool, checks ...func(context.Context, *sql.DB) error) (string, error) {
 	if source == "" || destination == "" {
 		return "", errors.New("restore source and destination are required")
 	}
-	if err := validateBackup(ctx, source); err != nil {
+	info, err := os.Stat(source)
+	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(destination), 0o750); err != nil {
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", errors.New("empty or non-regular backup")
+	}
+	for _, path := range []string{source, destination} {
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if _, e := os.Stat(path + suffix); e == nil {
+				return "", fmt.Errorf("检测到 SQLite 日志 %s，请先停服并完成检查点，勿直接删除日志", path+suffix)
+			} else if !errors.Is(e, os.ErrNotExist) {
+				return "", e
+			}
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(destination), 0750); err != nil {
+		return "", err
+	}
+	temporary := destination + ".restore-" + uuid.NewString()
+	if err := copyFile(source, temporary, 0600); err != nil {
+		return "", err
+	}
+	defer os.Remove(temporary)
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		defer os.Remove(temporary + suffix)
+	}
+	if err := validateBackup(ctx, temporary); err != nil {
+		return "", err
+	}
+	// Exercise pending migrations and verify secrets before moving the current DB.
+	db, err := Open(temporary)
+	if err != nil {
+		return "", err
+	}
+	if err := checkRestoredSchema(ctx, db); err != nil {
+		db.Close()
+		return "", err
+	}
+	for _, check := range checks {
+		if err := check(ctx, db); err != nil {
+			db.Close()
+			return "", err
+		}
+	}
+	if _, err := db.ExecContext(ctx, "DELETE FROM sessions"); err != nil {
+		db.Close()
+		return "", err
+	}
+	if err := db.Close(); err != nil {
+		return "", err
+	}
+	if err := validateBackup(ctx, temporary); err != nil {
 		return "", err
 	}
 	var previous string
-	if _, err := os.Stat(destination); err == nil {
-		if !replace {
+	if current, err := os.Stat(destination); err == nil {
+		if !replace || !current.Mode().IsRegular() || os.SameFile(current, info) {
 			return "", fmt.Errorf("database already exists: %s", destination)
 		}
-		previous = destination + ".before-restore-" + time.Now().Format("20060102T150405")
+		previous = destination + ".before-restore-" + time.Now().Format("20060102T150405.000000000")
 		if err := os.Rename(destination, previous); err != nil {
 			return "", fmt.Errorf("preserve current database: %w", err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	temporary := destination + ".restore.tmp"
-	if err := copyFile(source, temporary, 0o640); err != nil {
-		if previous != "" {
-			_ = os.Rename(previous, destination)
-		}
-		return "", err
-	}
 	if err := os.Rename(temporary, destination); err != nil {
 		_ = os.Remove(temporary)
 		if previous != "" {
-			_ = os.Rename(previous, destination)
+			return previous, errors.Join(err, os.Rename(previous, destination))
 		}
 		return "", fmt.Errorf("activate restored database: %w", err)
 	}
 	return previous, nil
 }
 
+// Check the migrated copy against this build's tables and columns. An entry
+// in schema_migrations alone cannot prove a migration completed intact.
+func checkRestoredSchema(ctx context.Context, db *sql.DB) error {
+	expected, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		return err
+	}
+	defer expected.Close()
+	expected.SetMaxOpenConns(1)
+	if err := migrate(ctx, expected); err != nil {
+		return err
+	}
+	const query = `SELECT m.name,p.name FROM sqlite_master AS m,pragma_table_info(m.name) AS p
+ WHERE m.type='table' AND m.name NOT GLOB 'sqlite_*'`
+	type field struct{ table, column string }
+	read := func(conn *sql.DB) (map[field]bool, error) {
+		rows, err := conn.QueryContext(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		found := map[field]bool{}
+		for rows.Next() {
+			var f field
+			if err := rows.Scan(&f.table, &f.column); err != nil {
+				return nil, err
+			}
+			found[f] = true
+		}
+		return found, rows.Err()
+	}
+	required, err := read(expected)
+	if err != nil {
+		return err
+	}
+	actual, err := read(db)
+	if err != nil {
+		return err
+	}
+	for f := range required {
+		if !actual[f] {
+			return fmt.Errorf("备份结构不完整，缺少 %s.%s", f.table, f.column)
+		}
+	}
+	return nil
+}
+
 func validateBackup(ctx context.Context, path string) error {
-	dsn := "file:" + filepath.ToSlash(path) + "?mode=ro&_pragma=busy_timeout(5000)"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openReadOnly(path)
 	if err != nil {
 		return err
 	}
@@ -161,7 +251,70 @@ func validateBackup(ctx context.Context, path string) error {
 	if result != "ok" {
 		return fmt.Errorf("backup integrity check failed: %s", result)
 	}
+	var ok bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM admin_users WHERE id=1 AND length(password_hash)>0)
+       AND EXISTS(SELECT 1 FROM schema_migrations WHERE version='001_initial.sql')
+       AND (SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('accounts','encrypted_secrets','r2_objects','jobs','system_settings','sessions'))=6`).Scan(&ok); err != nil || !ok {
+		return errors.New("备份缺少本程序数据表或管理员")
+	}
+	rows, err := db.QueryContext(ctx, "SELECT version FROM schema_migrations")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if _, err := fs.Stat(migrations, "migrations/"+name); err != nil {
+			return fmt.Errorf("不支持的备份版本 %q", name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_foreign_key_check").Scan(&count); err != nil {
+		return err
+	}
+	if count != 0 {
+		return errors.New("backup contains broken references")
+	}
 	return nil
+}
+
+func openReadOnly(path string) (*sql.DB, error) {
+	u := url.URL{Path: filepath.ToSlash(path)}
+	return sql.Open("sqlite", "file:"+u.EscapedPath()+"?mode=ro&_pragma=busy_timeout(5000)")
+}
+
+// InitializationState never creates a database or runs migrations.
+func InitializationState(ctx context.Context, path string) (string, error) {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return "empty", nil
+	} else if err != nil {
+		return "", err
+	}
+	db, err := openReadOnly(path)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	var initialized, hasData bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM admin_users WHERE id=1), EXISTS(SELECT 1 FROM accounts) OR EXISTS(SELECT 1 FROM encrypted_secrets) OR EXISTS(SELECT 1 FROM r2_objects)`).Scan(&initialized, &hasData); err != nil {
+		return "", err
+	}
+	if initialized {
+		return "initialized", nil
+	}
+	if hasData {
+		return "", errors.New("管理员缺失且数据库已有业务数据，请检查备份")
+	}
+	return "empty", nil
 }
 
 func copyFile(source, destination string, mode os.FileMode) error {

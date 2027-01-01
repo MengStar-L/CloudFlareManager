@@ -59,3 +59,42 @@ func TestAccountOperationLimitsAndUTCMonth(t *testing.T) {
 		t.Fatalf("UTC usage month = %q", got)
 	}
 }
+
+type inventoryUsage struct {
+	fakeUsageProvider
+	list accounts.RemoteBucketList
+}
+
+func (p inventoryUsage) R2BucketsAllJurisdictions(context.Context, string, string) (accounts.RemoteBucketList, error) {
+	return p.list, nil
+}
+
+func TestPartialInventoryRetainsCapacity(t *testing.T) {
+	store, accountStore, ctx := newIntentTestStore(t, Limits{StorageBytes: 100, AccountStorageBytes: 200})
+	account := createIntentAccount(t, accountStore, ctx, "primary")
+	bucket, err := store.CreateBucket(ctx, CreateBucketInput{AccountID: account.ID, Name: "managed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.ApplyAccountCapacity(ctx, account.ID, map[string]int64{bucket.ID: 19}, 51, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	provider := inventoryUsage{fakeUsageProvider{map[string]map[string]accounts.BucketUsage{account.CloudflareAccountID: {"managed": {PayloadBytes: 1}}}}, accounts.RemoteBucketList{Buckets: []accounts.RemoteBucket{{Name: "managed"}, {Name: "other"}, {Name: "managed", Jurisdiction: "eu"}}}}
+	service := Service{Index: store, Accounts: accountStore, Usage: provider}
+	if err = service.SyncAccountCapacity(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetAccountUsage(ctx, account.ID)
+	if err != nil || !got.UsageIncomplete || got.ManagedBytes != 19 || got.UnmanagedBytes != 51 {
+		t.Fatal(got, err)
+	}
+	provider.list.Buckets = provider.list.Buckets[:2]
+	service.Usage = provider
+	if err = service.SyncAccountCapacity(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetAccountUsage(ctx, account.ID)
+	if err != nil || !got.UsageIncomplete || got.ManagedBytes != 1 || got.UnmanagedBytes != 51 {
+		t.Fatal(got, err)
+	}
+}

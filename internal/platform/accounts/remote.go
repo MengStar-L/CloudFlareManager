@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -43,6 +44,15 @@ type RemoteBucketList struct {
 	SuccessfulJurisdictions map[string]bool
 }
 
+// NameCounts distinguishes a unique bucket from ambiguous analytics dimensions.
+func (list RemoteBucketList) NameCounts() map[string]int {
+	counts := make(map[string]int, len(list.Buckets))
+	for _, item := range list.Buckets {
+		counts[item.Name]++
+	}
+	return counts
+}
+
 // R2Buckets lists the R2 buckets that exist on Cloudflare for the account.
 func (c RemoteClient) R2Buckets(ctx context.Context, cloudflareAccountID, apiToken string) ([]RemoteBucket, error) {
 	return c.r2BucketsInJurisdiction(ctx, cloudflareAccountID, apiToken, "default")
@@ -56,22 +66,29 @@ func (c RemoteClient) R2BucketsAllJurisdictions(ctx context.Context, cloudflareA
 	if cloudflareAccountID == "" || apiToken == "" {
 		return result, fmt.Errorf("account ID and API token are required")
 	}
-	for _, jurisdiction := range jurisdictions {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		items, err := c.r2BucketsInJurisdiction(ctx, cloudflareAccountID, apiToken, jurisdiction)
-		if err != nil {
-			result.Warnings = append(result.Warnings, R2JurisdictionWarning{
-				Jurisdiction: jurisdiction, Message: r2JurisdictionFailure(err, jurisdiction, apiToken),
-			})
+	type response struct {
+		items []RemoteBucket
+		err   error
+	}
+	responses := make([]response, len(jurisdictions))
+	var wg sync.WaitGroup
+	for i, jurisdiction := range jurisdictions {
+		wg.Go(func() {
+			responses[i].items, responses[i].err = c.r2BucketsInJurisdiction(ctx, cloudflareAccountID, apiToken, jurisdiction)
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return RemoteBucketList{}, err
+	}
+	for i, res := range responses {
+		jurisdiction := jurisdictions[i]
+		if res.err != nil {
+			result.Warnings = append(result.Warnings, R2JurisdictionWarning{Jurisdiction: jurisdiction, Message: r2JurisdictionFailure(res.err, jurisdiction, apiToken)})
 			continue
 		}
 		result.SuccessfulJurisdictions[jurisdiction] = true
-		result.Buckets = append(result.Buckets, items...)
-	}
-	if err := ctx.Err(); err != nil {
-		return result, err
+		result.Buckets = append(result.Buckets, res.items...)
 	}
 	if len(result.SuccessfulJurisdictions) == 0 {
 		messages := make([]string, 0, len(result.Warnings))
@@ -364,9 +381,10 @@ func escapeR2ObjectKey(key string) string {
 // BucketUsage is the storage footprint of one bucket as reported by the
 // Cloudflare analytics dataset backing the official dashboard.
 type BucketUsage struct {
-	PayloadBytes  int64 `json:"payload_bytes"`
-	MetadataBytes int64 `json:"metadata_bytes"`
-	ObjectCount   int64 `json:"object_count"`
+	SampledAt     time.Time `json:"sampled_at"`
+	PayloadBytes  int64     `json:"payload_bytes"`
+	MetadataBytes int64     `json:"metadata_bytes"`
+	ObjectCount   int64     `json:"object_count"`
 }
 
 // R2BucketUsage returns per-bucket storage usage via the GraphQL analytics
@@ -383,8 +401,8 @@ func (c RemoteClient) R2BucketUsage(ctx context.Context, cloudflareAccountID, ap
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second}
 	}
-	since := time.Now().Add(-72 * time.Hour).UTC().Format(time.RFC3339)
-	query := fmt.Sprintf(`{ viewer { accounts(filter: {accountTag: %q}) { r2StorageAdaptiveGroups(limit: 500, filter: {datetime_geq: %q}) { dimensions { bucketName } max { payloadSize metadataSize objectCount } } } } }`, cloudflareAccountID, since)
+	since := time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+	query := fmt.Sprintf(`{ viewer { accounts(filter: {accountTag: %q}) { r2StorageAdaptiveGroups(limit: 10000, orderBy: [datetime_DESC], filter: {datetime_geq: %q}) { dimensions { bucketName datetime } max { payloadSize metadataSize objectCount } } } } }`, cloudflareAccountID, since)
 	payload, err := json.Marshal(map[string]string{"query": query})
 	if err != nil {
 		return nil, err
@@ -413,7 +431,8 @@ func (c RemoteClient) R2BucketUsage(ctx context.Context, cloudflareAccountID, ap
 				Accounts []struct {
 					Groups []struct {
 						Dimensions struct {
-							BucketName string `json:"bucketName"`
+							BucketName string    `json:"bucketName"`
+							Datetime   time.Time `json:"datetime"`
 						} `json:"dimensions"`
 						Max struct {
 							PayloadSize  float64 `json:"payloadSize"`
@@ -436,14 +455,17 @@ func (c RemoteClient) R2BucketUsage(ctx context.Context, cloudflareAccountID, ap
 	}
 	usage := make(map[string]BucketUsage)
 	for _, account := range envelope.Data.Viewer.Accounts {
+		if len(account.Groups) >= 10000 {
+			return nil, errors.New("R2 用量样本已达查询上限，保留上次有效容量")
+		}
 		for _, group := range account.Groups {
 			name := group.Dimensions.BucketName
 			if name == "" {
 				continue
 			}
-			current := usage[name]
-			if int64(group.Max.PayloadSize) >= current.PayloadBytes {
-				usage[name] = BucketUsage{
+			current, exists := usage[name]
+			if !exists || group.Dimensions.Datetime.After(current.SampledAt) {
+				usage[name] = BucketUsage{SampledAt: group.Dimensions.Datetime,
 					PayloadBytes:  int64(group.Max.PayloadSize),
 					MetadataBytes: int64(group.Max.MetadataSize),
 					ObjectCount:   int64(group.Max.ObjectCount),
