@@ -1,5 +1,9 @@
-import { FormEvent, useEffect, useRef, useState } from "react";
-import { ArrowRightLeft, Boxes, File, FolderInput, Gauge, Plus, RefreshCw, RotateCcw, ScanSearch, Search, Trash2, Unlink, Wrench } from "lucide-react";
+import { FormEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ArrowRight, ArrowRightLeft, Boxes, ChevronDown, Copy, File, FolderInput, Gauge, Plus, RefreshCw, RotateCcw, ScanSearch, Search, Trash2, Unlink, Wrench } from "lucide-react";
+import { Button, Menu, MenuItem, MenuTrigger, Popover } from "react-aria-components";
+import { BucketListWarnings, regionName, type JurisdictionWarning } from "../components/BucketListWarnings";
+import { ListTools } from "../components/ListTools";
+import { findingsLink, jobLabel, storageLink, usePageParams } from "../navigation";
 import { api } from "../api";
 import type {
   Account,
@@ -7,7 +11,6 @@ import type {
   Bucket,
   BucketDeleteConfirmation,
   BucketDeletionJobPayload,
-  BucketDeletionMode,
   R2AccountUsage,
   R2Object,
   RemoteBucketView,
@@ -18,7 +21,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Reveal } from "../components/Motion";
 import { SelectField } from "../components/SelectField";
 import { TableSkeleton } from "../components/Skeleton";
-import { useToast } from "../components/Toast";
+import { useCopyText, useToast } from "../components/Toast";
 
 interface RemoteUsageSummary {
   free_tier_bytes: number;
@@ -34,19 +37,6 @@ interface AccountBucketsView {
   usage?: RemoteUsageSummary;
   error?: string;
   warnings?: JurisdictionWarning[];
-}
-
-interface JurisdictionWarning {
-  jurisdiction: string;
-  message: string;
-}
-
-function BucketListWarnings({ warnings }: { warnings?: JurisdictionWarning[] }) {
-  if (!warnings?.length) return null;
-  return <div className="inline-notice bucket-list-warnings" role="status">
-    <strong>部分管辖区查询失败，已保留成功获取的桶和本地登记。</strong>
-    <ul>{warnings.map((warning) => <li key={warning.jurisdiction}><strong>{warning.jurisdiction}</strong>：{warning.message}</li>)}</ul>
-  </div>;
 }
 
 interface RemoteDeleteTarget {
@@ -126,8 +116,23 @@ function overviewBucketStatus(view: RemoteBucketView) {
   return <Status value="unmanaged" label="未纳入" />;
 }
 
+function ObjectKey({ value }: { value: string }) {
+  const copy = useCopyText();
+  const mount = /^\.cf-r2-manager\/webdav\/([^/]+)\/(.*)$/s.exec(value);
+  const folder = mount && new URLSearchParams({ mount: mount[1], path: mount[2].slice(0, mount[2].lastIndexOf("/") + 1) });
+  return <div className="object-key">
+    <span>{value}{folder && <small><a className="text-link" href={`#files?${folder}`}>打开所在文件夹 <ArrowRight size={13} /></a></small>}</span>
+    <button type="button" className="icon-button" aria-label="复制对象键" title="复制对象键" onClick={() => void copy(value, "对象键已复制")}><Copy size={14} /></button>
+  </div>;
+}
+
 export function StoragePage() {
-  const [tab, setTab] = useState<"objects" | "overview" | "buckets" | "maintenance">("objects");
+  const params = usePageParams();
+  const viewParam = params.get("tab");
+  const tab = viewParam === "overview" || viewParam === "buckets" || viewParam === "maintenance" ? viewParam : "objects";
+  const appliedPrefix = params.get("prefix") ?? "";
+  const findingBucket = tab === "maintenance" ? params.get("bucket") ?? "" : "";
+  const [scanned, setScanned] = useState<string[]>([]);
   const objectEpoch = useRef(0);
   const [cursor, setCursor] = useState({ filter: "", after: "" });
   const [paging, setPaging] = useState(false);
@@ -140,7 +145,14 @@ export function StoragePage() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [bucketAccountID, setBucketAccountID] = useState("");
+  const selectedID = params.get("account");
+  const bucketAccountID = selectedID ? accounts.find((account) => account.id === selectedID)?.id ?? "" : accounts[0]?.id ?? "";
+  const currentAccount = useRef(bucketAccountID);
+  const [bucketQuery, setBucketQuery] = useState("");
+  const [bucketFilter, setBucketFilter] = useState("all");
+  const [creating, setCreating] = useState(false);
+  const [move, setMove] = useState<{ source: Bucket; target: Bucket; prefix: string } | null>(null);
+  const setTab = (next: string) => { window.location.hash = storageLink(next, bucketAccountID, appliedPrefix); };
   const [remoteList, setRemoteList] = useState<RemoteBucketView[]>([]);
   const [usageSummary, setUsageSummary] = useState<RemoteUsageSummary | null>(null);
   const [remoteError, setRemoteError] = useState("");
@@ -156,8 +168,7 @@ export function StoragePage() {
   const [targetBucketID, setTargetBucketID] = useState("");
   const [unlinkTarget, setUnlinkTarget] = useState<Bucket | null>(null);
   const [remoteDeleteTarget, setRemoteDeleteTarget] = useState<RemoteDeleteTarget | null>(null);
-  const [remoteDeleteInitialMode, setRemoteDeleteInitialMode] = useState<BucketDeletionMode>("empty_only");
-  const [scanIDs, setScanIDs] = useState<string[]>([]);
+  const [jobIDs, setJobIDs] = useState<string[]>([]);
   const [deletionJobs, setDeletionJobs] = useState<BackgroundJob[]>([]);
   const deletionEpoch = useRef(0);
   const deletionPolling = useRef(false);
@@ -180,32 +191,53 @@ export function StoragePage() {
     }
   }
 
-  async function load(filter = prefix) {
+  // Refresh the currently visible tab even if a mutation finished after navigation.
+  const activeView = useRef({ tab: String(tab), filter: appliedPrefix, findingBucket });
+  async function load() {
+    const { tab: view, filter, findingBucket: bucket } = activeView.current;
+    const findingQuery = new URLSearchParams({ limit: "500" });
+    if (bucket) findingQuery.set("bucket_id", bucket);
     const request = ++objectEpoch.current;
     setPaging(false);
     setCursor({ filter, after: "" });
     try {
       const [objectData, bucketData, accountData, findingData] = await Promise.all([
-        api.get<{ objects: R2Object[]; next_marker?: string }>(`/api/v1/r2/objects?limit=500&prefix=${encodeURIComponent(filter)}`),
+        view === "objects" ? api.get<{ objects: R2Object[]; next_marker?: string }>(`/api/v1/r2/objects?limit=500&prefix=${encodeURIComponent(filter)}`) : null,
         api.get<{ buckets: Bucket[]; account_usage: R2AccountUsage[] }>("/api/v1/r2/buckets"),
         api.get<{ accounts: Account[] }>("/api/v1/accounts"),
-        api.get<{ findings: typeof findings }>("/api/v1/r2/findings?limit=500"),
+        view === "maintenance" ? api.get<{ findings: typeof findings }>(`/api/v1/r2/findings?${findingQuery}`) : null,
       ]);
       if (request !== objectEpoch.current) return;
-      setCursor({ filter, after: objectData.next_marker ?? "" });
+      if (objectData) {
+        setCursor({ filter, after: objectData.next_marker ?? "" });
+        setObjects(objectData.objects ?? []);
+      }
+      if (findingData) setFindings(findingData.findings ?? []);
       const nextAccounts = accountData.accounts ?? [];
       const nextBuckets = bucketData.buckets ?? [];
-      setObjects(objectData.objects ?? []); setBuckets(nextBuckets); setAccountUsage(bucketData.account_usage ?? []); setAccounts(nextAccounts); setFindings(findingData.findings ?? []);
-      setBucketAccountID((current) => nextAccounts.some((item) => item.id === current) ? current : (nextAccounts[0]?.id ?? ""));
+      setBuckets(nextBuckets);
+      setAccountUsage(bucketData.account_usage ?? []);
+      setAccounts(nextAccounts);
       setSourceBucketID((current) => nextBuckets.some((item) => item.id === current) ? current : "");
       setTargetBucketID((current) => nextBuckets.some((item) => item.id === current) ? current : "");
     } catch (reason) { if (request === objectEpoch.current) setError((reason as Error).message); }
     finally { if (request === objectEpoch.current) setLoading(false); }
   }
-  useEffect(() => { void load(""); }, []);
+  useLayoutEffect(() => {
+    activeView.current = { tab, filter: appliedPrefix, findingBucket };
+    setError("");
+    setMove(null);
+    setUnlinkTarget(null);
+    setRemoteDeleteTarget(null);
+    setPrefix(appliedPrefix);
+    if (tab === "objects") { setLoading(true); setObjects([]); }
+    if (tab === "maintenance") { setLoading(true); setFindings([]); }
+    void load();
+  }, [appliedPrefix, tab, findingBucket]);
 
   // 选中账号后从 Cloudflare 拉取全部真实存在的桶（含用量与阵列状态）。
   async function loadRemote(id = bucketAccountID) {
+    if (id !== currentAccount.current) return;
     const epoch = ++remoteEpoch.current;
     setRemoteWarnings([]);
     if (!id) { setRemoteList([]); setUsageSummary(null); setRemoteError(""); setRemoteLoading(false); return; }
@@ -240,6 +272,7 @@ export function StoragePage() {
     }
   }
   async function loadDeletionJobs(id = bucketAccountID) {
+    if (id !== currentAccount.current) return;
     if (!id) { setDeletionJobs([]); return; }
     const epoch = ++deletionEpoch.current;
     const path = `/api/v1/jobs?limit=200&type=r2.bucket.delete-remote&resource_key_prefix=${encodeURIComponent(`${id}/`)}`;
@@ -258,8 +291,30 @@ export function StoragePage() {
     }
   }
 
-  useEffect(() => {
+  function clearBucketFilters() {
+    setBucketQuery("");
+    setBucketFilter("all");
+  }
+
+  useLayoutEffect(() => {
+    currentAccount.current = bucketAccountID;
+    ++remoteEpoch.current;
+    ++deletionEpoch.current;
+    deletionPolling.current = false;
+    setDeletionJobs([]);
+    setRemoteList([]);
+    setUsageSummary(null);
+    setRemoteError("");
+    setRemoteWarnings([]);
+    setRemoteDeleteTarget(null);
+    setUnlinkTarget(null);
+    setError("");
+    clearBucketFilters();
+    setCreating(false);
     setNewBucketName("");
+  }, [bucketAccountID]);
+
+  useEffect(() => {
     if (tab === "buckets") void Promise.all([loadRemote(bucketAccountID), loadDeletionJobs(bucketAccountID)]);
   }, [bucketAccountID, tab]);
 
@@ -304,36 +359,47 @@ export function StoragePage() {
   }
   useEffect(() => { if (tab === "overview" && (overview === null || Date.now() - overviewFetchedAt.current > 30_000)) void loadOverview(); }, [tab, overview]);
 
-  // 远程列表不可用时的手动登记回退。
-  function trackScan(id?: string) {
-    if (id) setScanIDs((current) => current.includes(id) ? current : [...current, id]);
+  // 在同一页面内跟踪扫描、索引和迁移任务。
+  function trackJob(id?: string) {
+    if (id) setJobIDs((current) => current.includes(id) ? current : [...current, id]);
   }
 
   useEffect(() => {
-    if (!scanIDs.length) return;
+    if (!jobIDs.length) return;
     let cancelled = false;
     let timer = window.setTimeout(async function poll() {
-      const resolved = await Promise.allSettled(scanIDs.map((id) => api.get<{ job: BackgroundJob }>(`/api/v1/jobs/${id}`)));
+      const resolved = await Promise.allSettled(jobIDs.map((id) => api.get<{ job: BackgroundJob }>(`/api/v1/jobs/${id}`)));
       if (cancelled) return;
       const done = new Set<string>();
       for (const [index, response] of resolved.entries()) {
         if (response.status === "rejected") {
-          if (response.reason?.status === 404) done.add(scanIDs[index]);
+          if (response.reason?.status === 404) {
+            done.add(jobIDs[index]);
+            setError("找不到该任务，请在任务页核对执行结果。");
+          }
           continue;
         }
         const job = response.value.job;
-        if (job.status === "failed") setError(job.error || "存储桶扫描失败，请在任务页查看详情。");
+        if (job.status === "failed") setError(job.error || "任务失败，请在任务页查看详情。");
+        if (job.status === "succeeded") {
+          toast.show(`${jobLabel(job.type) || "后台任务"}已完成`);
+          const id = job.resource_key;
+          if (job.type === "r2.bucket.orphans.scan" && id) {
+            setScanned((items) => items.includes(id) ? items : [...items, id]);
+          }
+        }
         if (job.status === "succeeded" || job.status === "failed") done.add(job.id);
       }
       if (done.size) {
-        setScanIDs((items) => items.filter((id) => !done.has(id)));
+        setJobIDs((items) => items.filter((id) => !done.has(id)));
         void load();
         if (tab === "overview") void loadOverview();
+        else setOverview(null);
         if (tab === "buckets") void loadRemote();
       } else timer = window.setTimeout(poll, 2000);
     }, 1500);
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [scanIDs, tab, bucketAccountID, prefix]);
+  }, [jobIDs, tab, bucketAccountID, appliedPrefix]);
 
   async function addBucket(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -342,9 +408,11 @@ export function StoragePage() {
     const name = String(form.get("name") ?? "");
     if (busy || !name) return;
     setBusy(true);
+    setError("");
     try {
       const result = await api.post<{ scan_job_id?: string }>("/api/v1/r2/buckets", { account_id: bucketAccountID, name, adopted: form.get("adopted") === "on" });
-      trackScan(result.scan_job_id);
+      trackJob(result.scan_job_id);
+      setOverview(null);
       formElement.reset(); toast.show(form.get("adopted") === "on" ? "物理桶已登记，接管任务已创建" : "物理桶已登记"); await load();
     } catch (reason) { setError((reason as Error).message); }
     finally { setBusy(false); }
@@ -355,9 +423,14 @@ export function StoragePage() {
     const name = newBucketName.trim();
     if (busy || !bucketAccountID || !name) return;
     setBusy(true);
+    setError("");
     try {
       await api.post("/api/v1/r2/remote-buckets", { account_id: bucketAccountID, name });
-      setNewBucketName("");
+      if (currentAccount.current === bucketAccountID) {
+        setNewBucketName("");
+        setCreating(false);
+        clearBucketFilters();
+      }
       setOverview(null);
       toast.show(`存储桶 ${name} 已创建`);
       await loadRemote();
@@ -369,11 +442,12 @@ export function StoragePage() {
   async function enroll(view: RemoteBucketView) {
     if (busy) return;
     setBusy(true);
+    setError("");
     try {
       const result = await api.post<{ scan_job_id?: string }>("/api/v1/r2/buckets", { account_id: bucketAccountID, name: view.name, adopted: true });
-      trackScan(result.scan_job_id);
+      trackJob(result.scan_job_id);
       setOverview(null);
-      toast.show(`${view.name} 已纳入阵列，接管扫描任务已创建`);
+      toast.show(`${view.name} 已纳入阵列${result.scan_job_id ? "，正在扫描已有对象" : ""}`);
       await Promise.all([load(), loadRemote()]);
     } catch (reason) { setError((reason as Error).message); }
     finally { setBusy(false); }
@@ -384,8 +458,7 @@ export function StoragePage() {
     catch (reason) { setError((reason as Error).message); throw reason; }
   }
 
-  function openRemoteDeletion(view: RemoteBucketView, mode: BucketDeletionMode = "empty_only") {
-    setRemoteDeleteInitialMode(mode);
+  function openRemoteDeletion(view: RemoteBucketView) {
     setRemoteDeleteTarget({
       view,
       accountID: bucketAccountID,
@@ -406,10 +479,12 @@ export function StoragePage() {
         admin_password: confirmation.adminPassword,
       },
     );
-    setDeletionJobs((current) => [data.job, ...current.filter((job) => job.id !== data.job.id)]);
+    if (currentAccount.current === target.accountID) {
+      setDeletionJobs((current) => [data.job, ...current.filter((job) => job.id !== data.job.id)]);
+    }
     setOverview(null);
     toast.show(data.created ? `已创建删除任务：${target.view.name}` : `该桶已有删除任务：${target.view.name}`, "info");
-    if (target.accountID === bucketAccountID) {
+    if (target.accountID === currentAccount.current) {
       void Promise.all([loadRemote(target.accountID), loadDeletionJobs(target.accountID)]);
     }
   }
@@ -472,35 +547,61 @@ export function StoragePage() {
     return <Status value="unmanaged" label="未纳入" />;
   }
 
-  async function schedule(path: string, body: unknown = {}) {
+  async function submitJob(path: string, body: unknown = {}) {
+    const data = await api.post<{ job: BackgroundJob }>(path, body);
+    if (data.job.type === "r2.bucket.orphans.scan") {
+      setScanned((items) => items.filter((id) => id !== data.job.resource_key));
+    }
+    trackJob(data.job.id);
+    toast.show("任务已提交，完成后自动刷新", "info");
+  }
+
+  async function schedule(path: string) {
     if (busy) return;
     setBusy(true);
-    try {
-      const data = await api.post<{ job: { id: string } }>(path, body);
-      toast.show(`任务已创建：${data.job.id}`, "info");
-      await load();
-    } catch (reason) { setError((reason as Error).message); }
+    setError("");
+    try { await submitJob(path); }
+    catch (reason) { setError((reason as Error).message); }
     finally { setBusy(false); }
   }
 
-  async function rebalance(event: FormEvent<HTMLFormElement>) {
+  const localBuckets = buckets.filter((bucket) => bucket.account_id === bucketAccountID);
+  const movableBuckets = buckets.filter((bucket) => !bucket.lifecycle_state || bucket.lifecycle_state === "active");
+  const writableBuckets = movableBuckets.filter((bucket) => bucket.writable && bucket.health_status === "healthy");
+  const sourceOptions = writableBuckets.length > 1 ? movableBuckets :
+    writableBuckets.length ? movableBuckets.filter((bucket) => bucket.id !== writableBuckets[0].id) : [];
+  const targetOptions = writableBuckets.filter((bucket) => bucket.id !== sourceBucketID);
+  const canMove = sourceOptions.some((bucket) => bucket.id === sourceBucketID) && targetOptions.some((bucket) => bucket.id === targetBucketID);
+  const bucketLabel = (bucket: Bucket) => `${accounts.find((item) => item.id === bucket.account_id)?.name ?? bucket.account_id} / ${bucket.name}`;
+  const scanTarget = buckets.find((item) => item.id === findingBucket);
+  const managedCount = remoteList.filter((item) => item.managed).length;
+  const visibleBuckets = remoteList.filter((item) =>
+    (bucketFilter === "all" || Boolean(item.managed) === (bucketFilter === "managed")) &&
+    item.name.toLowerCase().includes(bucketQuery.trim().toLowerCase())
+  ).sort((a, b) => Number(b.managed) - Number(a.managed) || a.name.localeCompare(b.name));
+
+  function rebalance(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    if (!sourceBucketID || !targetBucketID || sourceBucketID === targetBucketID) return;
-    await schedule("/api/v1/r2/rebalance", {
-      source_bucket_id: sourceBucketID, target_bucket_id: targetBucketID, prefix: form.get("prefix"),
-    });
+    const source = sourceOptions.find((bucket) => bucket.id === sourceBucketID);
+    const target = targetOptions.find((bucket) => bucket.id === targetBucketID);
+    if (busy || !source || !target || source.id === target.id) return;
+    setMove({ source, target, prefix: String(new FormData(event.currentTarget).get("prefix") ?? "") });
+  }
+
+  function searchObjects(next: string) {
+    if (next === appliedPrefix) { setPrefix(next); setError(""); void load(); }
+    else window.location.hash = storageLink("objects", bucketAccountID, next);
   }
 
   return (
     <>
       <PageHeader
         title="R2 统一存储"
-        actions={<RefreshButton onRefresh={() => Promise.all([
+        actions={<RefreshButton onRefresh={() => { setError(""); return Promise.all([
           load(),
           tab === "overview" ? loadOverview() : tab === "buckets" ? loadRemote() : Promise.resolve(),
           tab === "buckets" ? loadDeletionJobs() : Promise.resolve(),
-        ])} />}
+        ]); }} />}
         tabs={<Segmented
           label="存储视图"
           value={tab}
@@ -514,9 +615,9 @@ export function StoragePage() {
         />}
       />
       {error && <ErrorBanner message={error} onClose={() => setError("")} />}
-      {scanIDs.length > 0 && <div role="status" className="notice">正在扫描 {scanIDs.length} 个存储桶，完成后自动刷新。可在任务页查看进度。</div>}
-      {tab === "overview" && accountUsage.length > 0 && <section className="panel">
-        <div className="panel-heading"><h2>账号容量与操作额度</h2></div>
+      {jobIDs.length > 0 && <div role="status" className="notice">正在执行 {jobIDs.length} 项后台任务，完成后自动刷新。 <a className="text-link" href="#activity">查看任务</a></div>}
+      {tab === "overview" && accountUsage.length > 0 && <details className="panel usage-details">
+        <summary>账号容量与操作额度 {accountUsage.some((item) => item.usage_incomplete) && <span className="field-hint">部分用量尚未核对完整</span>}<ChevronDown size={15} /></summary>
         <p className="field-hint">容量包含预留空间，缺少采样时保留上次记录。操作次数为本程序的本月统计，账单以 Cloudflare 为准。</p>
         <div className="table-wrap"><table>
           <thead><tr><th>账号</th><th>纳管 / 未纳管</th><th>预留</th><th>估算总量</th><th>账号上限</th><th>Class A（月）</th><th>Class B（月）</th></tr></thead>
@@ -525,20 +626,25 @@ export function StoragePage() {
             <td>{formatBytes(usage.managed_bytes)} / {usage.usage_incomplete && !usage.unmanaged_bytes && (!usage.usage_checked_at || usage.usage_checked_at.startsWith("0001")) ? "未知" : formatBytes(usage.unmanaged_bytes)}
               <small>{usage.usage_incomplete && "样本不完整 · "}{usage.usage_checked_at && !usage.usage_checked_at.startsWith("0001") ? "上次完整核对 " + new Date(usage.usage_checked_at).toLocaleString() : "尚未完整核对"}</small></td>
             <td>{formatBytes(usage.reserved_bytes)}</td>
-            <td>{formatBytes(usage.managed_bytes + usage.unmanaged_bytes + usage.reserved_bytes)}</td>
+            <td>{formatBytes(usage.managed_bytes + usage.unmanaged_bytes + usage.reserved_bytes)}{usage.usage_incomplete && <small>仅计已知用量</small>}</td>
             <td>{formatBytes(usage.account_storage_soft_limit_bytes)}</td>
             <td>{usage.class_a_ops.toLocaleString()} / {usage.class_a_soft_limit.toLocaleString()}</td>
             <td>{usage.class_b_ops.toLocaleString()} / {usage.class_b_soft_limit.toLocaleString()}</td>
           </tr>)}</tbody>
         </table></div>
-      </section>}
+      </details>}
       <Reveal key={tab}>{tab === "objects" ? <>
-        <form className="filter-bar" onSubmit={(event) => { event.preventDefault(); void load(prefix); }}>
-          <Search size={16} /><input aria-label="对象前缀" placeholder="按对象前缀筛选" value={prefix} onChange={(event) => setPrefix(event.target.value)} /><button type="submit">筛选</button>
+        <form className="object-search" onSubmit={(event) => { event.preventDefault(); searchObjects(prefix); }}>
+          <input aria-label="对象前缀" placeholder="输入对象键的开头，例如 photos/" value={prefix} onChange={(event) => setPrefix(event.target.value)} />
+          <button className="primary" type="submit"><Search size={16} />筛选</button>
+          {(appliedPrefix || prefix) && <button type="button" className="text-link" onClick={() => searchObjects("")}>清除筛选</button>}
         </form>
-        <section className="panel">{loading ? <TableSkeleton columns={5} /> : objects.length === 0 ? <Empty>暂无对象</Empty> : <div className="table-wrap"><table>
+        <section className="panel">{loading ? <TableSkeleton columns={5} /> : objects.length === 0 ?
+          <Empty>{appliedPrefix ? <>没有匹配此前缀的对象 <button className="text-link" onClick={() => searchObjects("")}>查看全部</button></> :
+            <>暂无索引对象 <a className="text-link" href={storageLink("buckets", bucketAccountID)}>去管理存储桶</a></>}</Empty>
+          : <div className="table-wrap"><table>
           <thead><tr><th>对象键</th><th>大小</th><th>类型</th><th>状态</th><th>更新时间</th></tr></thead>
-          <tbody>{objects.map((object) => <tr key={object.key}><td className="mono"><File size={14} />{object.key}</td><td>{formatBytes(object.size)}</td><td>{object.content_type || "-"}</td><td><Status value={object.state} /></td><td>{new Date(object.last_modified).toLocaleString()}</td></tr>)}</tbody>
+          <tbody>{objects.map((object) => <tr key={object.key}><td className="mono"><ObjectKey value={object.key} /></td><td>{formatBytes(object.size)}</td><td>{object.content_type || "-"}</td><td><Status value={object.state} /></td><td>{new Date(object.last_modified).toLocaleString()}</td></tr>)}</tbody>
         </table></div>}</section>
         {cursor.after && <div className="pagination"><span>已显示 {objects.length} 个对象</span>
           <button type="button" disabled={paging} onClick={() => void loadMoreObjects()}>{paging ? "加载中…" : "加载更多对象"}</button>
@@ -550,23 +656,24 @@ export function StoragePage() {
           const entryBuckets = entry.buckets ?? [];
           const usage = entry.usage;
           return <section className="panel" key={entry.account_id}>
-            <div className="panel-heading">
+            <div className="panel-heading account-buckets-heading">
               <h2>{entry.account_name}</h2>
               {usage && usage.total_bytes != null && <div className="overview-meta">
-                <span>默认管辖区对象数据 {formatBytes(usage.total_bytes)} · 估算剩余 {formatBytes(usage.remaining_bytes ?? 0)} / {formatBytes(usage.free_tier_bytes)}</span>
+                <span>默认区域已用 {formatBytes(usage.total_bytes)}{usage.remaining_bytes != null && <> · 估算剩余 {formatBytes(usage.remaining_bytes, 2)} / {formatBytes(usage.free_tier_bytes)}</>}</span>
                 <span className="usage-meter"><span style={{
                   width: `${Math.min(100, (usage.total_bytes / usage.free_tier_bytes) * 100)}%`,
                   background: usage.total_bytes / usage.free_tier_bytes > 0.85 ? "var(--warning)" : undefined,
                 }} /></span>
               </div>}
+              <a className="text-link" href={storageLink("buckets", entry.account_id, appliedPrefix)}>管理存储桶 <ArrowRight size={14} /></a>
             </div>
-            {entry.error ? <div className="notice">无法读取该账号的桶列表：{entry.error}</div>
+            {entry.error ? <div className="notice" role="alert">无法读取该账号的桶列表：{entry.error} <button className="text-link" disabled={overviewLoading} onClick={() => { setError(""); void loadOverview(); }}>重试</button></div>
               : usage?.usage_error ? <div className="notice">用量数据暂不可用：{usage.usage_error}</div> : null}
-            <BucketListWarnings warnings={entry.warnings} />
+            <BucketListWarnings warnings={entry.warnings} retry={() => { setError(""); void loadOverview(); }} busy={overviewLoading} />
             {!entry.error && (entryBuckets.length === 0 ? <Empty>{entry.warnings?.length ? "已成功查询的管辖区中暂无存储桶，其他区域的结果尚未确认" : "该账号下暂无存储桶"}</Empty> : <div className="table-wrap"><table>
               <thead><tr><th>桶名称</th><th>用量</th><th>对象数</th><th>阵列状态</th></tr></thead>
               <tbody>{[...entryBuckets].sort((a, b) => Number(b.managed) - Number(a.managed) || a.name.localeCompare(b.name)).map((view) => <tr key={`${view.jurisdiction || "default"}:${view.name}`} className={view.managed ? "row-managed" : ""}>
-                <td><strong>{view.name}</strong><small>{view.creation_date && <>创建于 {new Date(view.creation_date).toLocaleDateString()} · </>}{view.jurisdiction || "default"}</small></td>
+                <td><strong>{view.name}</strong><small>{view.creation_date && <>创建于 {new Date(view.creation_date).toLocaleDateString()} · </>}{regionName(view.jurisdiction || "default")}</small></td>
                 <td>{view.payload_bytes != null ? formatBytes(view.payload_bytes) : "—"}{view.usage_source === "index" ? <small>本地索引</small> : view.sampled_at && <small>采样于 {new Date(view.sampled_at).toLocaleString()}</small>}</td>
                 <td>{view.object_count != null ? view.object_count.toLocaleString() : "—"}</td>
                 <td>{overviewBucketStatus(view)}</td>
@@ -575,94 +682,132 @@ export function StoragePage() {
           </section>;
         })
       ) : tab === "buckets" ? !loading && accounts.length === 0 ? <NoAccountHint /> : <>
-        <div className="context-bar"><SelectField label="账号" value={bucketAccountID} onChange={setBucketAccountID} options={accounts.map((account) => ({ value: account.id, label: account.name }))} placeholder="选择账号" disabled={busy || remoteLoading} /></div>
-        <BucketListWarnings warnings={remoteWarnings} />
-        {remoteError ? <>
-          <div className="inline-notice">无法从 Cloudflare 拉取桶列表（{remoteError}），以下仅显示已登记的阵列桶，可手动登记。</div>
+        <div className="context-bar"><SelectField label="账号" value={bucketAccountID} onChange={(id) => { window.location.hash = storageLink("buckets", id, appliedPrefix); }} options={accounts.map((account) => ({ value: account.id, label: account.name }))} placeholder="选择账号" disabled={busy || !accounts.length} /></div>
+        <BucketListWarnings warnings={remoteWarnings} retry={() => void loadRemote()} busy={remoteLoading} />
+        {!loading && !bucketAccountID ? <div className="inline-notice" role="alert">链接中的账号已不可用，请从上方选择其他账号。</div> : remoteError ? <>
+          <div className="inline-notice">无法从 Cloudflare 拉取桶列表（{remoteError}），以下仅显示已登记的阵列桶，可手动登记。 <button type="button" className="text-link" onClick={() => void loadRemote()}>重试</button></div>
           <form className="form-band inline-form" onSubmit={addBucket}>
             <label>物理桶名称<input name="name" required /></label>
             <label className="checkbox-label"><input type="checkbox" name="adopted" />接管已有对象</label>
             <button className="primary" type="submit" disabled={!bucketAccountID || busy}><Plus size={16} />登记物理桶</button>
           </form>
-          <section className="panel">{loading ? <TableSkeleton columns={5} /> : buckets.length === 0 ? <Empty>暂无物理桶</Empty> : <div className="table-wrap"><table>
+          <section className="panel">{loading ? <TableSkeleton columns={5} /> : localBuckets.length === 0 ? <Empty>当前账号暂无本地登记</Empty> : <div className="table-wrap"><table>
             <thead><tr><th>桶名称</th><th>账号</th><th>实际 / 预留</th><th>状态</th><th /></tr></thead>
-            <tbody>{buckets.map((bucket) => {
+            <tbody>{localBuckets.map((bucket) => {
               const active = !bucket.lifecycle_state || bucket.lifecycle_state === "active";
               return <tr key={bucket.id}><td><strong>{bucket.name}</strong></td><td>{accounts.find((item) => item.id === bucket.account_id)?.name ?? bucket.account_id}</td><td>{formatBytes(bucket.storage_bytes)} / {formatBytes(bucket.reserved_storage_bytes)}<small>{bucket.usage_checked_at && !bucket.usage_checked_at.startsWith("0001") ? "上次核对 " + new Date(bucket.usage_checked_at).toLocaleString() : "尚未核对"}</small></td><td><Status value={bucket.lifecycle_state === "deleting" ? "running" : bucket.lifecycle_state === "delete_failed" ? "error" : bucket.health_status} label={bucket.lifecycle_state === "deleting" ? "正在删除" : bucket.lifecycle_state === "delete_failed" ? "删除失败" : undefined} /></td><td><div className="row-actions"><button className="icon-button" title="接管扫描" disabled={busy || !active} onClick={() => void schedule(`/api/v1/r2/buckets/${bucket.id}/adopt`)}><FolderInput size={15} /></button><button className="icon-button" title="孤立对象扫描" disabled={busy || !active} onClick={() => void schedule(`/api/v1/r2/buckets/${bucket.id}/orphans/scan`)}><ScanSearch size={15} /></button><button className="icon-button" title="仅移出阵列，不删除 Cloudflare 中的桶" disabled={!active} onClick={() => setUnlinkTarget(bucket)}><Unlink size={15} /></button></div></td></tr>;
             })}</tbody>
           </table></div>}</section>
         </> : <>
-          {usageSummary && <Reveal><section className="stat-band" aria-label="存储用量">
+          {usageSummary && <Reveal><section className="stat-band bucket-stats" aria-label="存储用量">
             <div className="stat">
-              <span>默认管辖区对象数据</span>
+              <span>默认区域已用</span>
               <strong>{usageSummary.total_bytes != null ? formatBytes(usageSummary.total_bytes) : "—"}</strong>
               {usageSummary.total_bytes != null && <span className="usage-meter"><span style={{
                 width: `${Math.min(100, (usageSummary.total_bytes / usageSummary.free_tier_bytes) * 100)}%`,
                 background: usageSummary.total_bytes / usageSummary.free_tier_bytes > 0.85 ? "var(--warning)" : undefined,
               }} /></span>}
             </div>
-            <div className="stat"><span>估算剩余额度（共 {formatBytes(usageSummary.free_tier_bytes)}）</span><strong>{usageSummary.remaining_bytes != null ? formatBytes(usageSummary.remaining_bytes) : "—"}</strong></div>
-            <div className="stat"><span>{remoteWarnings.length ? "已获取 / 已登记的桶" : "存储桶"}</span><strong>{remoteList.length}</strong></div>
-            <div className="stat"><span>阵列内</span><strong>{remoteList.filter((item) => item.managed).length}</strong></div>
+            <div className="stat"><span>估算剩余 / {formatBytes(usageSummary.free_tier_bytes)}</span><strong>{usageSummary.remaining_bytes != null ? formatBytes(usageSummary.remaining_bytes, 2) : "—"}</strong></div>
+            <div className="stat"><span>{remoteWarnings.length ? "当前可见的桶" : "存储桶"}</span><strong>{remoteList.length}</strong></div>
+            <div className="stat"><span>已纳入阵列</span><strong>{managedCount}</strong></div>
           </section></Reveal>}
-          <form className="form-band inline-form" onSubmit={createRemoteBucket}>
+          <div className="bucket-intro">
+            <span>纳入阵列后会自动扫描已有对象，完成后可在“对象”中查看。</span>
+            <button type="button" className="primary" disabled={!bucketAccountID || busy} aria-expanded={creating} onClick={() => setCreating(!creating)}>
+              {creating ? "收起" : <><Plus size={15} />新建存储桶</>}
+            </button>
+          </div>
+          {creating && <form className="form-band inline-form" onSubmit={createRemoteBucket}>
             <label>新建存储桶
-              <input value={newBucketName} onChange={(event) => setNewBucketName(event.target.value)} placeholder="my-bucket" pattern="[a-z0-9][a-z0-9-]{1,61}[a-z0-9]" title="3–63 位小写字母、数字或连字符" required />
-              <small className="field-hint">直接在 Cloudflare 创建存储桶；Token 需具备 Workers R2 Storage Edit 权限。创建后可选择是否纳入阵列。</small>
+              <input autoFocus value={newBucketName} onChange={(event) => setNewBucketName(event.target.value)} placeholder="my-bucket" pattern="[a-z0-9][a-z0-9-]{1,61}[a-z0-9]" title="3–63 位小写字母、数字或连字符" required />
+              <small className="field-hint">3–63 位小写字母、数字或连字符，首尾不能是连字符。会在 Cloudflare 创建空桶，之后可选择纳入阵列。</small>
             </label>
             <button className="primary" type="submit" disabled={!bucketAccountID || busy || !newBucketName.trim()}><Plus size={16} />创建存储桶</button>
-          </form>
+          </form>}
           <section className="panel">
-            <div className="panel-heading"><h2>{remoteWarnings.length ? "已获取的存储桶与本地登记" : "账号内全部存储桶"}</h2></div>
+            <ListTools label="搜索存储桶" query={bucketQuery} onSearch={setBucketQuery} selected={bucketFilter} onFilter={setBucketFilter}
+              filters={[
+                { id: "all", name: "全部", count: remoteList.length },
+                { id: "managed", name: "已纳入", count: managedCount },
+                { id: "other", name: "未纳入", count: remoteList.length - managedCount },
+              ]}
+            />
             {usageSummary?.usage_error && <div className="notice">用量数据暂不可用：{usageSummary.usage_error}</div>}
-            {remoteLoading ? <TableSkeleton columns={6} /> : remoteList.length === 0 ? <Empty>{remoteWarnings.length ? "已成功查询的管辖区中暂无存储桶，其他区域的结果尚未确认" : "该账号下暂无存储桶，先在上方创建一个"}</Empty> : <div className="table-wrap"><table>
-              <thead><tr><th>桶名称</th><th>管辖区</th><th>用量</th><th>对象数</th><th>阵列 / 删除状态</th><th /></tr></thead>
-              <tbody>{[...remoteList].sort((a, b) => Number(b.managed) - Number(a.managed) || a.name.localeCompare(b.name)).map((view) => {
-                const local = view.bucket_id ? buckets.find((bucket) => bucket.id === view.bucket_id) : undefined;
+            {loading || remoteLoading ? <TableSkeleton columns={6} /> : remoteList.length === 0 ?
+              <Empty>{remoteWarnings.length ? "已查询的区域中暂无存储桶，其他区域尚未确认" : "该账号下暂无存储桶，可在上方新建"}</Empty> :
+              visibleBuckets.length === 0 ? <Empty>没有符合条件的桶 <button className="text-link" onClick={clearBucketFilters}>清除筛选</button></Empty> :
+              <div className="table-wrap"><table className="bucket-table">
+              <thead><tr><th>桶名称</th><th>区域</th><th>用量</th><th>对象数</th><th>状态</th><th>操作</th></tr></thead>
+              <tbody>{visibleBuckets.map((view) => {
+                const local = view.bucket_id ? localBuckets.find((bucket) => bucket.id === view.bucket_id) : undefined;
                 const jurisdiction = view.jurisdiction || "default";
                 const supported = jurisdiction === "default";
                 const job = findDeletionJob(view);
                 const identityIssue = deletionIdentityIssue(view);
                 const failed = !identityIssue && (job?.status === "failed" || view.deletion_status === "failed" || view.lifecycle_state === "delete_failed");
                 const deleting = job?.status === "pending" || job?.status === "running" || (view.lifecycle_state === "deleting" && !failed);
-                const lastMode = deletionPayload(job).mode;
-                const retryMode = (job?.error_code || view.deletion_error_code) === "bucket_not_empty" ? "empty_and_delete" : (lastMode ?? "empty_only");
                 const active = !view.lifecycle_state || view.lifecycle_state === "active";
                 const deleteActionLabel = view.remote_missing ? "清理远端已不存在的本地登记" : failed ? "重试删除存储桶" : "删除 Cloudflare 存储桶";
-                const deleteDisabledReason = !supported
-                  ? "当前版本仅支持删除 default 管辖区的存储桶。"
-                  : identityIssue || (deleting ? "删除任务正在执行，请等待任务完成。" : "");
+                const deleteDisabledReason = identityIssue || (deleting ? "删除任务正在执行，请等待任务完成。" : "");
                 const showSeparateDeleteReason = Boolean(deleteDisabledReason) && (!identityIssue || Boolean(view.remote_unknown));
-                const deleteReasonID = `bucket-delete-reason-${jurisdiction}-${view.name}`;
+                const canScan = active && !view.remote_missing && !view.remote_unknown && !deleting && !!view.bucket_id;
                 return <tr key={`${jurisdiction}:${view.name}`}>
                   <td><strong>{view.name}</strong>{view.creation_date && <small>创建于 {new Date(view.creation_date).toLocaleDateString()}</small>}</td>
-                  <td><span className="mono">{jurisdiction}</span></td>
-                  <td>{view.payload_bytes != null ? formatBytes(view.payload_bytes) : "—"}{view.usage_source === "index" ? <small>本地索引</small> : view.sampled_at && <small>采样于 {new Date(view.sampled_at).toLocaleString()}</small>}</td>
-                  <td>{view.object_count != null ? view.object_count.toLocaleString() : "—"}</td>
-                  <td>{renderRemoteBucketStatus(view)}{showSeparateDeleteReason && <small id={deleteReasonID} className="bucket-action-reason">{deleteDisabledReason}</small>}</td>
-                  <td><div className="row-actions">
-                    {view.managed ? <>
-                      {!view.remote_missing && !view.remote_unknown && active && <>
-                        <button className="icon-button" title="接管扫描" disabled={busy} onClick={() => void schedule(`/api/v1/r2/buckets/${view.bucket_id}/adopt`)}><FolderInput size={15} /></button>
-                        <button className="icon-button" title="孤立对象扫描" disabled={busy} onClick={() => void schedule(`/api/v1/r2/buckets/${view.bucket_id}/orphans/scan`)}><ScanSearch size={15} /></button>
-                      </>}
-                      <button className="icon-button" title="仅移出阵列，不删除 Cloudflare 中的桶" disabled={!local || !active} onClick={() => { if (local) setUnlinkTarget(local); }}><Unlink size={15} /></button>
-                    </> : <button className="primary secondary-command" title={supported ? "纳入阵列" : "当前版本暂不支持纳管非默认管辖区的桶"} disabled={busy || !supported || deleting} onClick={() => void enroll(view)}><FolderInput size={15} />纳入阵列</button>}
-                    <button
-                      className="icon-button danger"
-                      title={deleteDisabledReason || deleteActionLabel}
-                      aria-label={deleteDisabledReason ? `${deleteActionLabel}：${deleteDisabledReason}` : deleteActionLabel}
-                      aria-describedby={showSeparateDeleteReason ? deleteReasonID : undefined}
-                      disabled={Boolean(deleteDisabledReason)}
-                      onClick={() => openRemoteDeletion(view, failed ? retryMode : "empty_only")}
-                    >{failed ? <RotateCcw size={15} /> : <Trash2 size={15} />}</button>
-                  </div></td>
+                  <td data-label="区域">{regionName(jurisdiction)}</td>
+                  <td data-label="用量">{view.payload_bytes != null ? formatBytes(view.payload_bytes) : "—"}{view.usage_source === "index" ? <small>本地索引</small> : view.sampled_at && <small>采样于 {new Date(view.sampled_at).toLocaleString()}</small>}</td>
+                  <td data-label="对象数">{view.object_count != null ? view.object_count.toLocaleString() : "—"}</td>
+                  <td data-label="状态">{renderRemoteBucketStatus(view)}
+                    {view.bucket_id && scanned.includes(view.bucket_id) && <small>
+                      <a className="text-link" href={findingsLink(view.bucket_id, bucketAccountID, appliedPrefix)}>查看扫描结果</a>
+                    </small>}
+                    {showSeparateDeleteReason && <small className="bucket-action-reason">{deleteDisabledReason}</small>}</td>
+                  <td>{!supported ? <span className="field-hint">该区域仅支持查看</span> : <div className="row-actions">
+                    {view.managed ? canScan && <button className="primary secondary-command" disabled={busy} onClick={() => void schedule(`/api/v1/r2/buckets/${view.bucket_id}/orphans/scan`)}>
+                      <ScanSearch size={15} />扫描未收录
+                    </button> : <button className="primary secondary-command" disabled={busy || deleting || !!identityIssue} onClick={() => void enroll(view)}>
+                      <FolderInput size={15} />纳入阵列
+                    </button>}
+                    <MenuTrigger>
+                      <Button className="more-actions" aria-label={`${view.name} 更多操作`} isDisabled={busy || deleting}>更多 <ChevronDown size={14} /></Button>
+                      <Popover className="bucket-popover" placement="bottom end">
+                        <Menu className="bucket-menu" aria-label={`${view.name} 的操作`}>
+                          {view.managed && canScan && <MenuItem id="adopt" onAction={() => void schedule(`/api/v1/r2/buckets/${view.bucket_id}/adopt`)}>
+                            <FolderInput size={15} />接管已有对象
+                          </MenuItem>}
+                          {view.managed && <MenuItem id="unlink" isDisabled={!local || !active} onAction={() => { if (local) setUnlinkTarget(local); }}>
+                            <Unlink size={15} />仅移出阵列
+                          </MenuItem>}
+                          <MenuItem id="delete" className="delete-option" isDisabled={Boolean(deleteDisabledReason)} onAction={() => openRemoteDeletion(view)}>
+                            {failed ? <RotateCcw size={15} /> : <Trash2 size={15} />}{deleteActionLabel}
+                          </MenuItem>
+                        </Menu>
+                      </Popover>
+                    </MenuTrigger>
+                  </div>}</td>
                 </tr>;
               })}</tbody>
             </table></div>}
           </section>
         </>}
       </> : <>
+        <section className="panel scan-results">
+          <div className="panel-heading account-buckets-heading">
+            <h2>{findingBucket ? `扫描结果 · ${scanTarget ? bucketLabel(scanTarget) : findingBucket}` : "扫描发现"}</h2>
+            {findingBucket && <a className="text-link" href={storageLink("maintenance", bucketAccountID, appliedPrefix)}>查看全部桶</a>}
+          </div>
+          {loading ? <TableSkeleton columns={5} /> : findings.length === 0 ?
+            <Empty>{findingBucket ? "该桶暂无扫描发现" : "暂无扫描发现"} <a className="text-link" href={storageLink("buckets", scanTarget?.account_id ?? bucketAccountID, appliedPrefix)}>去物理桶扫描</a></Empty> :
+            <div className="table-wrap"><table>
+              <thead><tr><th>类型</th><th>物理桶</th><th>对象键</th><th>详情</th><th>发现时间</th></tr></thead>
+              <tbody>{findings.map((finding) => <tr key={finding.id}>
+                <td><Status value={finding.kind} /></td>
+                <td>{buckets.find((item) => item.id === finding.physical_bucket_id)?.name ?? finding.physical_bucket_id}</td>
+                <td className="mono">{finding.physical_key}</td>
+                <td>{finding.detail ?? "—"}</td><td>{new Date(finding.found_at).toLocaleString()}</td>
+              </tr>)}</tbody>
+            </table></div>}
+        </section>
         <section className="panel maintenance-panel">
           <div className="panel-heading"><h2>维护操作</h2></div>
           <div className="maintenance-item">
@@ -674,15 +819,29 @@ export function StoragePage() {
             <button className="primary secondary-command" disabled={busy} onClick={() => void schedule("/api/v1/r2/index/rebuild")}><RefreshCw size={15} />执行</button>
           </div>
         </section>
+        {!sourceOptions.length ? <div className="bucket-intro"><span>迁移对象需要两个阵列桶，目标桶必须正常且可写。</span>
+          <a className="text-link" href={storageLink("buckets", bucketAccountID, appliedPrefix)}>去管理存储桶 <ArrowRight size={14} /></a></div> :
         <form className="form-band rebalance-form" onSubmit={rebalance}>
-          <SelectField label="源物理桶" value={sourceBucketID} onChange={setSourceBucketID} options={buckets.map((bucket) => ({ value: bucket.id, label: bucket.name }))} required />
+          <SelectField label="源物理桶" value={sourceBucketID} onChange={(id) => { setSourceBucketID(id); setTargetBucketID(""); }} options={sourceOptions.map((bucket) => ({ value: bucket.id, label: bucketLabel(bucket) }))} required />
           <ArrowRightLeft size={18} />
-          <SelectField label="目标物理桶" value={targetBucketID} onChange={setTargetBucketID} options={buckets.filter((bucket) => bucket.id !== sourceBucketID).map((bucket) => ({ value: bucket.id, label: bucket.name }))} required />
-          <label>对象前缀<input name="prefix" /></label>
-          <button className="primary" type="submit" disabled={!sourceBucketID || !targetBucketID || sourceBucketID === targetBucketID || busy}><ArrowRightLeft size={15} />再均衡</button>
-        </form>
-        <section className="panel"><div className="panel-heading"><h2>扫描发现</h2></div>{findings.length === 0 ? <Empty>暂无扫描发现</Empty> : <div className="table-wrap"><table><thead><tr><th>类型</th><th>物理桶</th><th>对象键</th><th>详情</th><th>发现时间</th></tr></thead><tbody>{findings.map((finding) => <tr key={finding.id}><td><Status value={finding.kind} /></td><td>{buckets.find((bucket) => bucket.id === finding.physical_bucket_id)?.name ?? finding.physical_bucket_id}</td><td className="mono">{finding.physical_key}</td><td>{finding.detail ?? "-"}</td><td>{new Date(finding.found_at).toLocaleString()}</td></tr>)}</tbody></table></div>}</section>
+          <SelectField label="目标物理桶" value={targetBucketID} onChange={setTargetBucketID} disabled={!sourceBucketID} options={targetOptions.map((bucket) => ({ value: bucket.id, label: bucketLabel(bucket) }))} required />
+          <label>对象前缀<input name="prefix" placeholder="留空则迁移全部" /></label>
+          <button className="primary" type="submit" disabled={!canMove || busy}><ArrowRightLeft size={15} />迁移对象</button>
+        </form>}
       </>}</Reveal>
+      <ConfirmDialog
+        open={Boolean(move)}
+        title="确认迁移对象"
+        description={move ? `将“${bucketLabel(move.source)}”中${move.prefix ? `前缀为“${move.prefix}”的已索引对象` : "已索引的全部对象"}迁移至“${bucketLabel(move.target)}”。确认开始后台迁移？` : ""}
+        confirmLabel="开始迁移"
+        danger={false}
+        onOpenChange={(open) => { if (!open) setMove(null); }}
+        onConfirm={async () => {
+          if (move) await submitJob("/api/v1/r2/rebalance", {
+            source_bucket_id: move.source.id, target_bucket_id: move.target.id, prefix: move.prefix,
+          });
+        }}
+      />
       <ConfirmDialog
         open={Boolean(unlinkTarget)}
         title="移出阵列"
@@ -696,7 +855,7 @@ export function StoragePage() {
         bucketName={remoteDeleteTarget?.view.name ?? ""}
         accountName={remoteDeleteTarget?.accountName}
         objectCount={remoteDeleteTarget?.view.object_count}
-        initialMode={remoteDeleteInitialMode}
+        initialMode="empty_only"
         remoteMissing={remoteDeleteTarget?.view.remote_missing}
         onOpenChange={(open) => { if (!open) setRemoteDeleteTarget(null); }}
         onConfirm={deleteRemoteBucket}

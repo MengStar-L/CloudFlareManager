@@ -6,7 +6,8 @@ import { Empty, ErrorBanner, PageHeader, RefreshButton, Status } from "../compon
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { SelectField } from "../components/SelectField";
 import { TableSkeleton } from "../components/Skeleton";
-import { useToast } from "../components/Toast";
+import { usePageParams } from "../navigation";
+import { useToast, useCopyText } from "../components/Toast";
 
 const scopes: Record<Credential["kind"], string[]> = {
   s3: ["r2:read", "r2:write"], webdav: ["r2:read", "r2:write"], ai: ["ai:invoke"],
@@ -42,7 +43,9 @@ export function AccessPage() {
   const [credentials, setCredentials] = useState<Credential[]>([]);
   const [endpoints, setEndpoints] = useState<ProtocolEndpoints | null>(null);
   const [readOnly, setReadOnly] = useState(false);
-  const [kind, setKind] = useState<Credential["kind"]>("s3");
+  const preset = usePageParams().get("kind");
+  const [kind, setKind] = useState<Credential["kind"]>(preset === "webdav" || preset === "ai" ? preset : "s3");
+  const copy = useCopyText();
   const [created, setCreated] = useState<Credential | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -138,7 +141,7 @@ export function AccessPage() {
           <small>密钥已加密保存，之后可随时在下方列表中点击眼睛图标查看。</small>
         </div>
         <div className="secret-band-actions">
-          <button className="icon-button" onClick={() => { void navigator.clipboard.writeText(token); toast.show("密钥已复制", "info"); }} title="复制密钥"><Copy size={16} /></button>
+          <button className="icon-button" onClick={() => void copy(token, "密钥已复制")} title="复制密钥"><Copy size={16} /></button>
           <button className="icon-button" onClick={() => setCreated(null)} title="关闭"><X size={15} /></button>
         </div>
       </section>}
@@ -158,14 +161,15 @@ export function AccessPage() {
           const secretShown = revealed[credential.id];
           const connection = credentialEndpoint(credential.kind, endpoints);
           return <tr key={credential.id} className={credential.disabled ? "row-muted" : ""}>
-            <td data-label="名称"><strong>{credential.name}</strong></td>
+            <td data-label="名称"><div><strong>{credential.name}</strong>{credential.kind === "webdav" && !credential.disabled &&
+              <small><a className="text-link" href={`#files?mount=${encodeURIComponent(credential.id)}`}>打开文件</a></small>}</div></td>
             <td data-label="类型">{credential.kind.toUpperCase()}</td>
             <td className="mono" data-label="公开 ID">{credential.public_id}</td>
             <td className="connection-cell" data-label="连接地址">
               <div className="connection-value">
                 <div><code>{connection.url || "-"}</code>{connection.detail && <small>{connection.detail}</small>}</div>
                 {connection.url && <button type="button" className="icon-button" title="复制连接地址"
-                  onClick={() => { void navigator.clipboard.writeText(connection.url); toast.show("连接地址已复制", "info"); }}><Copy size={15} /></button>}
+                  onClick={() => void copy(connection.url, "连接地址已复制")}><Copy size={15} /></button>}
               </div>
             </td>
             <td className="secret-cell" data-label="密钥">
@@ -177,9 +181,11 @@ export function AccessPage() {
                 {secretShown !== undefined ? <EyeOff size={15} /> : <Eye size={15} />}
               </button>
               {secretShown !== undefined && <button className="icon-button" title="复制密钥"
-                onClick={() => { void navigator.clipboard.writeText(secretShown); toast.show("密钥已复制", "info"); }}><Copy size={15} /></button>}
+                onClick={() => void copy(secretShown, "密钥已复制")}><Copy size={15} /></button>}
             </td>
-            <td data-label="范围">{credential.scopes.join(", ")}</td>
+            <td data-label="范围" title={credential.scopes.join(", ")}>{credential.scopes.map((scope) =>
+              scope === "r2:read" ? "读取" : scope === "r2:write" ? "写入" : scope === "ai:invoke" ? "调用 AI" : scope
+            ).join("、")}</td>
             <td data-label="状态"><Status value={credential.disabled ? "disabled" : "available"} label={credential.disabled ? "已撤销" : "可用"} /></td>
             <td className="access-actions"><div className="row-actions">
               <button className="icon-button" title={credential.disabled ? "重新启用并生成新密钥" : "轮换密钥"} onClick={() => setPendingAction({ kind: "rotate", credential })}><RotateCw size={15} /></button>

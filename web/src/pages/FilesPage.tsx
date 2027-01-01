@@ -4,6 +4,7 @@ import {
   LoaderCircle, MoreHorizontal, Upload,
 } from "lucide-react";
 import { APIError, api } from "../api";
+import { ListTools } from "../components/ListTools";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import {
   downloadFile, FileContextMenu, FileDetailsDialog, FileEntryIcon, FilePreview,
@@ -22,6 +23,9 @@ interface MoveConflict { entry: FileEntry; destination: string }
 
 export function FilesPage({ mountID, path, onNavigate, onPending }: { onPending: (active: boolean) => void; mountID: string; path: string; onNavigate: (mountID: string, path: string) => void }) {
   const [entries, setEntries] = useState<FileEntry[]>([]);
+  const [query, setQuery] = useState("");
+  const search = query.trim().toLowerCase();
+  const matches = search ? entries.filter((entry) => entry.name.toLowerCase().includes(search)) : entries;
   const [directoryCount, setDirectoryCount] = useState(0);
   const [fileCount, setFileCount] = useState(0);
   const [mountName, setMountName] = useState("");
@@ -87,7 +91,7 @@ export function FilesPage({ mountID, path, onNavigate, onPending }: { onPending:
   }, [mountID, path]);
 
   useEffect(() => {
-    setEntries([]); setNextMarker(""); setMountName(""); setLoadingMore(false);
+    setQuery(""); setEntries([]); setNextMarker(""); setMountName(""); setLoadingMore(false);
     setDirectoryCount(0); setFileCount(0); setContextMenu(null); setPreviewTarget(null);
     setRenameTarget(null); setDeleteTarget(null); setDetailsTarget(null); setMoveTarget(null);
     setMoveConflict(null); setNewFolderOpen(false);
@@ -332,9 +336,19 @@ export function FilesPage({ mountID, path, onNavigate, onPending }: { onPending:
           </nav>
           {mountID && <div className="file-count">{directoryCount} 个文件夹，{fileCount} 个文件</div>}
         </div>
-        {loading ? <TableSkeleton columns={5} rows={7} /> : entries.length === 0 ? <Empty><div className="file-empty"><FolderOpen size={32} /><p>此文件夹为空</p></div></Empty> : <div className="table-wrap"><table className="file-table">
+        {entries.length > 0 && <ListTools label={nextMarker ? "筛选已加载的项目" : mountID ? "筛选当前文件夹" : "搜索挂载点"} query={query} onSearch={setQuery}>
+          <span className="field-hint" role="status">{search && `匹配 ${matches.length} 项 · `}已加载 {entries.length} 项{nextMarker && "，可在下方加载更多"}</span>
+        </ListTools>}
+        {loading ? <TableSkeleton columns={5} rows={7} /> : matches.length === 0 ? <Empty>
+          <div className="file-empty"><FolderOpen size={32} />
+            {search ? <><p>{nextMarker ? "已加载的项目中没有匹配项" : "没有匹配项"}</p><button type="button" className="text-link" onClick={() => setQuery("")}>清除筛选</button></> :
+              error ? <button type="button" className="text-link" onClick={() => void load()}>重新加载</button> :
+              mountID ? <><p>此文件夹为空，可拖入文件或点击上传</p><button type="button" className="text-link" onClick={() => fileInput.current?.click()}>选择文件</button></> :
+              <><p>还没有 WebDAV 挂载点，创建密钥后即可管理文件。</p><a className="text-link" href="#access?kind=webdav">创建 WebDAV 密钥</a></>}
+          </div>
+        </Empty> : <div className="table-wrap"><table className="file-table">
           <thead><tr><th>名称</th><th>大小</th><th>类型</th><th>修改时间</th><th aria-label="操作" /></tr></thead>
-          <tbody>{entries.map((entry) => <tr key={`${entry.kind}:${entry.mount_id ?? ""}:${entry.key}`} className={entry.disabled ? "file-mount-disabled" : ""} onClick={() => openEntry(entry)} onContextMenu={(event) => { if (entry.kind === "mount") return; event.preventDefault(); showContextMenu(entry, event.clientX, event.clientY); }}>
+          <tbody>{matches.map((entry) => <tr key={`${entry.kind}:${entry.mount_id ?? ""}:${entry.key}`} className={entry.disabled ? "file-mount-disabled" : ""} onClick={() => openEntry(entry)} onContextMenu={(event) => { if (entry.kind === "mount") return; event.preventDefault(); showContextMenu(entry, event.clientX, event.clientY); }}>
             <td><button className="file-entry-name" onClick={(event) => { event.stopPropagation(); openEntry(entry); }}><FileEntryIcon entry={entry} /><span>{entry.name}</span></button></td>
             <td>{entry.kind !== "file" ? "--" : formatBytes(entry.size)}</td>
             <td>{entry.kind === "mount" ? (entry.disabled ? "WebDAV 挂载点（已撤销）" : "WebDAV 挂载点") : entry.kind === "directory" ? "文件夹" : entry.content_type || "未知"}</td>

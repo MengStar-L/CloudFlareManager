@@ -38,6 +38,7 @@ export interface Bucket {
   account_id: string;
   name: string;
   health_status: string;
+  writable: boolean;
   storage_bytes: number;
   reserved_storage_bytes: number;
   usage_checked_at: string;

@@ -1,5 +1,6 @@
 import { FormEvent, Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Check, KeyRound, LoaderCircle, Plus, ShieldCheck, Trash2, X } from "lucide-react";
+import { storageLink } from "../navigation";
 import { APIError, api } from "../api";
 import type { Account, BackgroundJob } from "../types";
 import { Empty, ErrorBanner, PageHeader, RefreshButton, Status } from "../components/UI";
@@ -238,7 +239,8 @@ export function AccountsPage() {
         </Empty> : <div className="table-wrap"><table className="accounts-table">
           <thead><tr><th>名称</th><th>Account ID</th><th>健康</th><th>能力</th><th aria-label="操作" /></tr></thead>
           <tbody>{accounts.map((account) => <Fragment key={account.id}><tr className="account-row">
-            <td data-label="名称"><strong>{account.name}</strong></td>
+            <td data-label="名称"><div><strong>{account.name}</strong>
+              <small><a className="text-link" href={storageLink("buckets", account.id)}>管理存储桶</a></small></div></td>
             <td data-label="Account ID" className="mono">{account.cloudflare_account_id}</td>
             <td data-label="健康">{account.verification || startingVerification === account.id ? <span className="account-verifying" role="status"><LoaderCircle size={14} className="spin" aria-hidden="true" />{account.verification?.status === "running" ? "正在检测" : account.verification?.attempts ? "等待重试" : "等待检测"}</span> : <Status value={account.health_status} label={accountHealthLabel(account.health_status)} />}</td>
             <td data-label="能力">{account.verification || startingVerification === account.id ? <div className="account-detection-progress" aria-label="能力检测进行中"><span aria-hidden="true" /></div> : <div className="capabilities">{account.capabilities?.map((capability) => <span className={capability.available ? "enabled" : "failed"} key={capability.name} title={`${capabilityName(capability.name)}：${capability.available ? "检测通过" : "检测未通过"}`} aria-label={`${capabilityName(capability.name)}：${capability.available ? "检测通过" : "检测未通过"}`}>{capability.available ? <Check size={12} aria-hidden="true" /> : <X size={12} aria-hidden="true" />}{capability.name}</span>)}</div>}</td>

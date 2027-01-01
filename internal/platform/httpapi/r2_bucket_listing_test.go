@@ -48,7 +48,7 @@ func TestRemoteBucketListsKeepPartialResults(t *testing.T) {
 				if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 					t.Fatal(err)
 				}
-				if len(result.Warnings) != 1 || result.Warnings[0].Jurisdiction != failed {
+				if len(result.Warnings) != 1 || result.Warnings[0].Jurisdiction != failed || result.Warnings[0].HTTPStatus != 403 || result.Warnings[0].Code != 10003 {
 					t.Fatalf("warnings = %#v", result.Warnings)
 				}
 				localFound, euFound := false, false

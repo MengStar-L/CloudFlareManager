@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { findingsLink, jobLabel, usePageParams } from "../navigation";
+import { ListTools } from "../components/ListTools";
 import { api } from "../api";
 import { Empty, ErrorBanner, PageHeader, RefreshButton, Segmented, Status } from "../components/UI";
 import { Reveal } from "../components/Motion";
@@ -30,7 +32,10 @@ function deletionPayload(job: BackgroundJob): BucketDeletionJobPayload {
 }
 
 function jobTypeLabel(job: BackgroundJob) {
-  if (job.type !== "r2.bucket.delete-remote") return job.type;
+  if (job.type === "r2.bucket.orphans.scan" && job.status === "succeeded" && job.resource_key) {
+    return <>{jobLabel(job.type)}<small><a className="text-link" href={findingsLink(job.resource_key)}>查看扫描结果</a></small></>;
+  }
+  if (job.type !== "r2.bucket.delete-remote") return jobLabel(job.type);
   const payload = deletionPayload(job);
   return <><strong>R2 删除桶</strong>{payload.bucket_name && <small>{payload.bucket_name}</small>}</>;
 }
@@ -52,13 +57,24 @@ function jobError(job: BackgroundJob) {
 }
 
 export function ActivityPage() {
-  const [tab, setTab] = useState<"jobs" | "audit">("jobs");
+  const params = usePageParams();
+  const tab = params.get("tab") === "audit" ? "audit" : "jobs";
+  const status = params.get("status");
+  const filter = status === "active" || status === "failed" || status === "succeeded" ? status : "all";
+  const [query, setQuery] = useState("");
+  function navigate(view: string, next: string) {
+    const search = new URLSearchParams();
+    if (view === "audit") search.set("tab", view);
+    if (next !== "all") search.set("status", next);
+    window.location.hash = search.size ? `activity?${search}` : "activity";
+  }
   const [jobs, setJobs] = useState<BackgroundJob[]>([]);
   const [events, setEvents] = useState<Array<Record<string, unknown>>>([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
 
   async function load() {
+    setError("");
     const [jobData, auditData] = await Promise.allSettled([
       api.get<{ jobs: BackgroundJob[] }>("/api/v1/jobs?limit=200"),
       api.get<{ events: Array<Record<string, unknown>> }>("/api/v1/audit?limit=200"),
@@ -71,7 +87,15 @@ export function ActivityPage() {
   }
   useEffect(() => { void load(); }, []);
 
-  const hasActiveJobs = jobs.some((job) => job.status === "pending" || job.status === "running");
+  const active = (job: BackgroundJob) => job.status === "pending" || job.status === "running";
+  const activeCount = jobs.filter(active).length;
+  const hasActiveJobs = activeCount > 0;
+  const search = query.trim().toLowerCase();
+  const visibleJobs = jobs.filter((job) =>
+    (filter === "all" || (filter === "active" ? active(job) : job.status === filter)) &&
+    (!search || [job.type, jobLabel(job.type), job.id, job.error_code, jobError(job), job.resource_key,
+      job.type === "r2.bucket.delete-remote" ? deletionPayload(job).bucket_name : ""].join(" ").toLowerCase().includes(search))
+  );
   useEffect(() => {
     if (!hasActiveJobs) return;
     let cancelled = false;
@@ -101,7 +125,7 @@ export function ActivityPage() {
         tabs={<Segmented
           label="活动视图"
           value={tab}
-          onChange={setTab}
+          onChange={(next) => navigate(next, filter)}
           items={[
             { id: "jobs", label: "后台任务" },
             { id: "audit", label: "审计事件" },
@@ -109,8 +133,21 @@ export function ActivityPage() {
         />}
       />
       {error && <ErrorBanner message={error} onClose={() => setError("")} />}
-      <Reveal key={tab}><section className="panel">{loading ? <TableSkeleton columns={6} /> : tab === "jobs" ? (jobs.length === 0 ? <Empty>暂无任务</Empty> : <div className="table-wrap"><table><thead><tr><th>类型</th><th>状态</th><th>尝试</th><th>进度</th><th>错误</th><th>更新时间</th></tr></thead><tbody>
-        {jobs.map((job) => <tr key={job.id}><td>{jobTypeLabel(job)}</td><td><Status value={job.status} /></td><td>{job.attempts ?? 0} / {job.max_attempts ?? 0}</td><td>{jobProgress(job)}</td><td className="danger-text">{job.error_code && <small className="mono">{job.error_code}</small>}{jobError(job)}</td><td>{job.updated_at ? new Date(job.updated_at).toLocaleString() : "—"}</td></tr>)}
+      <Reveal key={tab}><section className="panel">
+        {tab === "jobs" && !loading && <ListTools label="搜索任务、ID 或错误" query={query} onSearch={setQuery} selected={filter}
+          onFilter={(value) => navigate("jobs", value)}
+          filters={[
+            { id: "all", name: "全部", count: jobs.length },
+            { id: "active", name: "进行中", count: activeCount },
+            { id: "failed", name: "失败", count: jobs.filter((job) => job.status === "failed").length },
+            { id: "succeeded", name: "已完成", count: jobs.filter((job) => job.status === "succeeded").length },
+          ]}>
+          <span className="field-hint">最近 200 条{hasActiveJobs && " · 自动刷新中"}</span>
+        </ListTools>}
+        {loading ? <TableSkeleton columns={6} /> : tab === "jobs" ? (visibleJobs.length === 0 ? <Empty>
+          {filter === "all" && !query ? "暂无任务" : <>没有符合条件的任务 <button type="button" className="text-link" onClick={() => { setQuery(""); navigate("jobs", "all"); }}>查看全部</button></>}
+        </Empty> : <div className="table-wrap"><table><thead><tr><th>类型</th><th>状态</th><th>尝试</th><th>进度</th><th>错误</th><th>更新时间</th></tr></thead><tbody>
+        {visibleJobs.map((job) => <tr key={job.id}><td title={`${job.type} · ${job.id}`}>{jobTypeLabel(job)}</td><td><Status value={job.status} /></td><td>{job.attempts ?? 0} / {job.max_attempts ?? 0}</td><td>{jobProgress(job)}</td><td className="danger-text">{job.error_code && <small className="mono">{job.error_code}</small>}{jobError(job)}</td><td>{job.updated_at ? new Date(job.updated_at).toLocaleString() : "—"}</td></tr>)}
       </tbody></table></div>) : (events.length === 0 ? <Empty>暂无审计事件</Empty> : <div className="table-wrap"><table><thead><tr><th>时间</th><th>操作</th><th>资源</th><th>协议</th><th>结果</th><th>请求 ID</th></tr></thead><tbody>
         {events.map((event) => <tr key={String(event.id)}><td>{new Date(String(event.created_at)).toLocaleString()}</td><td>{String(event.action)}</td><td className="mono">{String(event.resource)}</td><td>{String(event.protocol)}</td><td><Status value={String(event.result)} /></td><td className="mono">{String(event.request_id)}</td></tr>)}
       </tbody></table></div>)}</section></Reveal>

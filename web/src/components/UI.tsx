@@ -109,18 +109,25 @@ export function ErrorBanner({ message, onClose }: { message: string; onClose?: (
   return <div className="error-banner" role="alert"><AlertTriangle size={16} /><span>{message}</span>{onClose && <button className="icon-button" onClick={onClose} title="关闭"><X size={15} /></button>}</div>;
 }
 
+const statusLabels: Record<string, string> = {
+  healthy: "正常", available: "可用", unavailable: "不可用", unknown: "未知", committed: "已存储",
+  completed: "已完成", succeeded: "已完成", success: "成功", pending: "排队中", running: "执行中",
+  processing: "处理中", exporting: "导出中", deleting: "删除中", failed: "失败", error: "异常",
+  disabled: "已停用", denied: "已拒绝", degraded: "受限", warning: "需关注", orphan: "未收录",
+};
+
 export function Status({ value, label }: { value: string; label?: string }) {
   const normalized = value.toLowerCase();
   const tone = ["healthy", "completed", "succeeded", "success", "committed", "available"].includes(normalized) ? "good" :
     ["error", "failed", "failure", "denied", "disabled", "delete_failed"].includes(normalized) ? "bad" :
     ["warning", "degraded"].includes(normalized) ? "warn" :
-    ["pending", "running", "processing", "deleting"].includes(normalized) ? "live" : "neutral";
-  return <span className={`status ${tone}`}><span />{label ?? value}</span>;
+    ["pending", "running", "processing", "deleting", "exporting"].includes(normalized) ? "live" : "neutral";
+  return <span className={`status ${tone}`}><span />{label ?? statusLabels[normalized] ?? value}</span>;
 }
 
-export function formatBytes(value: number) {
+export function formatBytes(value: number, decimals = 1) {
   if (!Number.isFinite(value) || value <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
   const index = Math.min(Math.floor(Math.log(value) / Math.log(1000)), units.length - 1);
-  return `${(value / 1000 ** index).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+  return `${(value / 1000 ** index).toFixed(index === 0 ? 0 : decimals)} ${units[index]}`;
 }

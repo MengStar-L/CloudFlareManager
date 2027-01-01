@@ -34,6 +34,8 @@ type RemoteClient struct {
 const remoteBucketPageLimit = 10
 
 type R2JurisdictionWarning struct {
+	HTTPStatus   int    `json:"http_status,omitempty"`
+	Code         int    `json:"code,omitempty"`
 	Jurisdiction string `json:"jurisdiction"`
 	Message      string `json:"message"`
 }
@@ -84,7 +86,12 @@ func (c RemoteClient) R2BucketsAllJurisdictions(ctx context.Context, cloudflareA
 	for i, res := range responses {
 		jurisdiction := jurisdictions[i]
 		if res.err != nil {
-			result.Warnings = append(result.Warnings, R2JurisdictionWarning{Jurisdiction: jurisdiction, Message: r2JurisdictionFailure(res.err, jurisdiction, apiToken)})
+			warning := R2JurisdictionWarning{Jurisdiction: jurisdiction, Message: r2JurisdictionFailure(res.err, jurisdiction, apiToken)}
+			var apiErr *CloudflareAPIError
+			if errors.As(res.err, &apiErr) {
+				warning.HTTPStatus, warning.Code = apiErr.StatusCode, apiErr.Code
+			}
+			result.Warnings = append(result.Warnings, warning)
 			continue
 		}
 		result.SuccessfulJurisdictions[jurisdiction] = true

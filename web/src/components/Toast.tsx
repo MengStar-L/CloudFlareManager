@@ -51,3 +51,15 @@ export function useToast() {
   if (!value) throw new Error("useToast must be used inside ToastProvider");
   return value;
 }
+
+export function useCopyText() {
+  const toast = useToast();
+  return async (text: string, success: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.show(success);
+    } catch {
+      toast.show("无法访问剪贴板，请选中文本手动复制。", "error");
+    }
+  };
+}
